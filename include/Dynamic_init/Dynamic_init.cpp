@@ -24,7 +24,7 @@ bool Dynamic_init::Data_processing(MeasureGroup& meas)
     }
     return true; 
 }
-bool Dynamic_init::Data_processing_lo(M3D rot, V3D t, double time, IntegrationBase *pre_integration){
+bool Dynamic_init::Data_processing_lo(M3D rot, V3D t, double time, const std::shared_ptr<IntegrationBase> &pre_integration){
     CalibState calibState(rot, t, time);
     calibState.pre_integration = pre_integration;
     system_state.push_back(calibState);
@@ -115,7 +115,7 @@ MatrixXd TangentBasis(Vector3d &g0)
     Vector3d b, c;
     Vector3d a = g0.normalized();
     Vector3d tmp(0, 0, 1);
-    if(a == tmp)
+    if(std::abs(a.dot(tmp)) > 0.99)
         tmp << 1, 0, 0;
     b = (tmp - a * (a.transpose() * tmp)).normalized();
     c = a.cross(b);
@@ -134,13 +134,12 @@ void Dynamic_init::RefineGravity(StatesGroup icp_state, Vector3d &g, VectorXd &x
     int n_state = all_frame_count * 3 + 2 + 3;
 
     MatrixXd A{n_state, n_state};
-    A.setZero();
     VectorXd b{n_state};
-    b.setZero();
-
 
     for(int k = 0; k < 4; k++)
     {
+        A.setZero();
+        b.setZero();
         MatrixXd lxly(3, 2);
         lxly = TangentBasis(g0);
         int i = 0;
@@ -248,7 +247,7 @@ void Dynamic_init::LinearAlignment(StatesGroup icp_state, VectorXd &x){
     A = A * 1000.0;
     b = b * 1000.0;
     x = A.ldlt().solve(b);
-    std::ofstream outFile("/home/myx/fighting/dynamic_init_lidar_inertial/src/LiDAR_DYNAMIC_INIT/Log/A_ba.txt");
+    std::ofstream outFile(FILE_DIR("A_ba.txt"));
     outFile<<A;
     outFile.close();
     Vector3d g = x.segment<3>(n_state - 6);
@@ -264,7 +263,7 @@ void Dynamic_init::LinearAlignment(StatesGroup icp_state, VectorXd &x){
     auto v_0_ = x.segment<3>(0);
     cout<<"----------------------------------------------------"<<endl;
     ROS_WARN_STREAM(" result g     " << g.norm() << " " << g.transpose());
-    ROS_WARN_STREAM(" ba     " <<  ba.transpose());
+    ROS_WARN_STREAM(" ba     " <<  ba_.transpose());
     ROS_WARN_STREAM(" v_0     " <<  v_0_.transpose());
 }
 
@@ -278,13 +277,12 @@ void Dynamic_init::RefineGravity_withoutba(StatesGroup icp_state, Vector3d &g, V
     int n_state = all_frame_count * 3 + 2;
 
     MatrixXd A{n_state, n_state};
-    A.setZero();
     VectorXd b{n_state};
-    b.setZero();
-
 
     for(int k = 0; k < 4; k++)
     {
+        A.setZero();
+        b.setZero();
         MatrixXd lxly(3, 2);
         lxly = TangentBasis(g0);
         int i = 0;
@@ -389,7 +387,7 @@ void Dynamic_init::LinearAlignment_withoutba(StatesGroup icp_state, VectorXd &x)
     x = A.ldlt().solve(b);
     Vector3d g = x.segment<3>(n_state - 3);
     auto v_0 = x.segment<3>(0);
-    std::ofstream outFile("/home/myx/fighting/dynamic_init_lidar_inertial/src/LiDAR_DYNAMIC_INIT/Log/A.txt");
+    std::ofstream outFile(FILE_DIR("A.txt"));
     outFile<<A;
     outFile.close();
     // cout<<"size: "<<x.size()<<endl;

@@ -36,7 +36,7 @@ Preprocess::Preprocess()
     cos160 = cos(cos160 / 180 * M_PI);
     smallp_intersect = cos(smallp_intersect / 180 * M_PI);
 
-    log_pre.open("/home/ywl/i2lo_log_pre.txt", std::ios::out);
+    log_pre.open(DEBUG_FILE_DIR("i2lo_log_pre.txt"), std::ios::out);
     log_pre.precision(9);
     log_pre.setf(std::ios::fixed);
 }

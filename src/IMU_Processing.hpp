@@ -4,6 +4,7 @@
 #include <cmath>
 #include <math.h>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <fstream>
@@ -85,7 +86,7 @@ class ImuProcess
   V3D acc_0;
   V3D gyr_0;
   vector<GYR_> GYR_pose;
-  IntegrationBase *tmp_pre_integration;
+  std::shared_ptr<IntegrationBase> tmp_pre_integration;
 
 private:
   void IMU_init(const MeasureGroup &meas, StatesGroup &state, int &N);
@@ -128,7 +129,7 @@ ImuProcess::ImuProcess()
   fout_imu.open(DEBUG_FILE_DIR("imu.txt"),ios::out);
 }
 
-ImuProcess::~ImuProcess() {delete tmp_pre_integration;}
+ImuProcess::~ImuProcess() = default;
 
 void ImuProcess::Reset() 
 {
@@ -296,7 +297,8 @@ void ImuProcess::Forward_propagation_with_imu(const MeasureGroup &meas, StatesGr
         frame_dt = pcl_out.points.back().curvature / double(1000) - pcl_out.points.front().curvature / double(1000);
         frame_end_time = pcl_out.points.back().curvature;
         if(meas.imu.empty()){
-          cout<<"**************************"<<endl;
+          ROS_WARN("Empty IMU buffer on first frame in Forward_propagation_with_imu.");
+          return;
         }
         last_imu_ = meas.imu.back();
         acc_0.x() = meas.imu.back()->linear_acceleration.x;
@@ -305,7 +307,7 @@ void ImuProcess::Forward_propagation_with_imu(const MeasureGroup &meas, StatesGr
         gyr_0.x() = meas.imu.back()->angular_velocity.x;
         gyr_0.y() = meas.imu.back()->angular_velocity.y;
         gyr_0.z() = meas.imu.back()->angular_velocity.z;
-        tmp_pre_integration = new IntegrationBase{Zero3d, Zero3d, Zero3d, Zero3d};
+        tmp_pre_integration = std::make_shared<IntegrationBase>(Zero3d, Zero3d, Zero3d, Zero3d);
         return;
     }
     else
@@ -324,7 +326,7 @@ void ImuProcess::Forward_propagation_with_imu(const MeasureGroup &meas, StatesGr
         M3D R_imu(state_inout.rot_end);
         /*** forward propagation at each imu point ***/
         double dt = 0;
-        tmp_pre_integration = new IntegrationBase{acc_0, gyr_0, ba, bg};
+        tmp_pre_integration = std::make_shared<IntegrationBase>(acc_0, gyr_0, ba, bg);
         for (auto it_imu = v_imu.begin(); it_imu < (v_imu.end() - 1); it_imu++)
         {
             auto &&head = *(it_imu);
@@ -352,14 +354,17 @@ void ImuProcess::Forward_propagation_with_imu(const MeasureGroup &meas, StatesGr
             if(tail->header.stamp.toSec() > pcl_end_time){
                 dt = pcl_end_time - head->header.stamp.toSec();
                 double dt_ = tail->header.stamp.toSec() - pcl_end_time;
-                double w1 = dt / (dt + dt_);
-                double w2 = dt_ / (dt + dt_);
-                linear_acceleration_.x() = w1 * tail->linear_acceleration.x + w2 * tail->linear_acceleration.x;
-                linear_acceleration_.y() = w1 * tail->linear_acceleration.y + w2 * tail->linear_acceleration.y;
-                linear_acceleration_.z() = w1 * tail->linear_acceleration.z + w2 * tail->linear_acceleration.z;
-                angular_velocity_.x() = w1 * tail->angular_velocity.x + w2 * tail->angular_velocity.x;
-                angular_velocity_.y() = w1 * tail->angular_velocity.y + w2 * tail->angular_velocity.y;
-                angular_velocity_.z() = w1 * tail->angular_velocity.z + w2 * tail->angular_velocity.z;
+                double denom = dt + dt_;
+                if (denom > 1e-9) {
+                    double w1 = dt / denom;
+                    double w2 = dt_ / denom;
+                    linear_acceleration_.x() = w2 * head->linear_acceleration.x + w1 * tail->linear_acceleration.x;
+                    linear_acceleration_.y() = w2 * head->linear_acceleration.y + w1 * tail->linear_acceleration.y;
+                    linear_acceleration_.z() = w2 * head->linear_acceleration.z + w1 * tail->linear_acceleration.z;
+                    angular_velocity_.x() = w2 * head->angular_velocity.x + w1 * tail->angular_velocity.x;
+                    angular_velocity_.y() = w2 * head->angular_velocity.y + w1 * tail->angular_velocity.y;
+                    angular_velocity_.z() = w2 * head->angular_velocity.z + w1 * tail->angular_velocity.z;
+                }
                 acc_0 = linear_acceleration_;
                 gyr_0 = angular_velocity_;
             }
@@ -371,8 +376,7 @@ void ImuProcess::Forward_propagation_with_imu(const MeasureGroup &meas, StatesGr
             /** In CV model，bias_a represents linear acceleration **/
             F_x.block<3, 3>(0, 0) = Exp(angvel_avr, -dt);
             F_x.block<3, 3>(0, 15) = - Eye3d * dt;
-            // F_x.block<3, 3>(3, 12) = R_imu * dt;     //?
-            F_x.block<3, 3>(3, 12) = state_inout.rot_end * dt;
+            F_x.block<3, 3>(3, 12) = R_imu * dt;
 
             pos_imu += R_imu * vel_imu * dt;
             cov_w.block<3, 3>(0, 0).diagonal() = cov_gyr_scale * dt * dt;
@@ -396,8 +400,7 @@ void ImuProcess::Forward_propagation_with_imu(const MeasureGroup &meas, StatesGr
         state_inout.rot_end = rot_end;    //imu
 
         /** Position Propagation **/
-        // state_inout.pos_end = pos_imu;
-        state_inout.pos_end += state_inout.rot_end * state_inout.vel_end * dt;
+        state_inout.pos_end = pos_imu;
 
         last_imu_ = meas.imu.back();
         last_lidar_end_time_ = pcl_end_time;

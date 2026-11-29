@@ -1,0 +1,19 @@
+# Build artifacts
+build/
+devel/
+*.o
+*.so
+*.a
+
+# Logs and saved point clouds
+Log/*
+!Log/.gitkeep
+PCD/
+*.pcd
+
+# OS & IDE files
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*~

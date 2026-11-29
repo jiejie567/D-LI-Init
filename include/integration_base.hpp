@@ -2,7 +2,6 @@
 
 #include "common_lib.h"
 
-#include <ceres/ceres.h>
 using namespace Eigen;
 extern double ACC_N, ACC_W;
 extern double GYR_N, GYR_W;
@@ -181,7 +180,7 @@ public:
         Eigen::Matrix3d dq_dbg = jacobian.block<3, 3>(3, 12);
 
         Eigen::Matrix3d dv_dba = jacobian.block<3, 3>(6, 9);
-        Eigen::Matrix3d dv_dbg = jacobian.block<3, 3>(4, 12);
+        Eigen::Matrix3d dv_dbg = jacobian.block<3, 3>(6, 12);
 
         Eigen::Vector3d dba = Bai - linearized_ba;
         Eigen::Vector3d dbg = Bgi - linearized_bg;

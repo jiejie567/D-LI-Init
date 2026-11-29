@@ -5,15 +5,14 @@
 #include <deque>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <csignal>
 #include <so3_math.h>
 #include <Eigen/Eigen>
 #include <condition_variable>
 #include <common_lib.h>
 #include <algorithm>
-#include <ceres/ceres.h>
 #include <sys/time.h>
-#include "matplotlibcpp.h"
 #include <pcl/io/pcd_io.h>
 #include "../integration_base.hpp"
 #include <pcl/registration/icp.h>
@@ -21,7 +20,6 @@
 #include <pcl/registration/ndt.h>
 #include <pcl/common/common.h>
 #include <pcl/common/transforms.h>
-#include "../integration_base.hpp"
 #include <pcl/filters/voxel_grid.h>
 #include <pcl/features/normal_3d_omp.h>
 #include <pcl/features/fpfh_omp.h>
@@ -30,7 +28,6 @@
 
 #define FILE_DIR(name)     (string(string(ROOT_DIR) + "Log/"+ name))
 
-namespace plt = matplotlibcpp;
 using namespace std;
 using namespace Eigen;
 
@@ -41,7 +38,7 @@ typedef pcl::PointCloud<pcl::FPFHSignature33> FPFHFeature;
 struct CalibState {
     M3D R;
     V3D T;
-    IntegrationBase *pre_integration;
+    std::shared_ptr<IntegrationBase> pre_integration;
     double timeStamp;
 
     CalibState(M3D R_, V3D T_, double t_) : R(R_), T(T_), timeStamp(t_){
@@ -61,7 +58,7 @@ public:
     vector<GYR_> GYR_first;
     vector<GYR_> GYR_pose;
     vector<MeasureGroup> Initialized_data;
-    IntegrationBase *tmp_pre_integration;
+    std::shared_ptr<IntegrationBase> tmp_pre_integration;
     V3D acc_0;
     V3D gyr_0;
     bool dynamic_init_fished = false;
@@ -82,7 +79,7 @@ public:
     void Dynamic_Initialization(int &orig_odom_freq, int &cut_frame_num, double &timediff_imu_wrt_lidar,
                             const double &move_start_time);
     bool Data_processing(MeasureGroup& meas);
-    bool Data_processing_lo(M3D rot, V3D t, double time, IntegrationBase *pre_integration);
+    bool Data_processing_lo(M3D rot, V3D t, double time, const std::shared_ptr<IntegrationBase> &pre_integration);
     void Data_propagate();
     void clear();
     void print_initialization_result(V3D &bias_g, V3D &bias_a, V3D gravity, V3D V_0);

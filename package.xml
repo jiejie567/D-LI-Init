@@ -4,16 +4,16 @@
   <version>0.0.0</version>
 
   <description>
-    This is a modified version of LOAM which is original algorithm
-    is described in the following paper:
-    J. Zhang and S. Singh. LOAM: Lidar Odometry and Mapping in Real-time.
-      Robotics: Science and Systems Conference (RSS). Berkeley, CA, July 2014.
+    D-LI-Init: Dynamic Initialization for LiDAR-Inertial SLAM (IEEE/ASME T-MECH 2025).
+    Built upon FAST-LIO, I2EKF-LO, and LOAM.
   </description>
 
-  <maintainer email="dev@livoxtech.com">claydergc</maintainer>
+  <maintainer email="498530205@qq.com">Jie Xu</maintainer>
 
-  <license>BSD</license>
+  <license>GPLv2</license>
 
+  <author email="498530205@qq.com">Jie Xu</author>
+  <author>Yongxin Ma</author>
   <author email="zhangji@cmu.edu">Ji Zhang</author>
   
   <buildtool_depend>catkin</buildtool_depend>

@@ -14,7 +14,7 @@
 
 
     <group if="$(arg rviz)">
-      <node launch-prefix="nice" pkg="rviz" type="rviz" name="rviz_init" args="-d $(find lidar_imu_init)/rviz_cfg/D_LI_init.rviz" />
+      <node launch-prefix="nice" pkg="rviz" type="rviz" name="rviz_init" args="-d $(find lidar_imu_init)/rviz_cfg/D_Li_init.rviz" />
     </group>
 
     launch-prefix="gdb -ex run --args"

@@ -36,7 +36,6 @@
 #include "IMU_Processing.hpp"
 #include "ros/package.h"
 #include <unistd.h>
-#include <Python.h>
 #include <Eigen/Core>
 #include <nav_msgs/Odometry.h>
 #include <nav_msgs/Path.h>
@@ -52,10 +51,6 @@
 #include <Dynamic_init/Dynamic_init.h>
 
 #include <math.h>
-#ifndef DEPLOY
-#include "matplotlibcpp.h"
-namespace plt = matplotlibcpp;
-#endif
 
 #define LASER_POINT_COV     (0.001)
 #define MAXN                (720000)
@@ -443,6 +438,7 @@ void standard_pcl_cbk(const sensor_msgs::PointCloud2::ConstPtr &msg)
         ROS_ERROR("lidar loop back, clear Lidar buffer.");
         lidar_buffer.clear();
         time_buffer.clear();
+        lidar_points_buffer.clear();
     }
 
     last_timestamp_lidar = msg->header.stamp.toSec();
@@ -928,6 +924,7 @@ void map_incremental()
     PointNoNeedDownsample.reserve(feats_points_size);
     for (int i = 0; i < feats_points_size; i++)
     {
+        const PointType pt_world = point3DtoPCLPoint(feats_points[i], WORLD);
         /* decide if need add to map */
         if (!Nearest_Points[i].empty() && flg_EKF_inited)
         {
@@ -935,18 +932,18 @@ void map_incremental()
             bool need_add = true;
             BoxPointType Box_of_Point;
             PointType downsample_result, mid_point;
-            mid_point.x = floor(point3DtoPCLPoint(feats_points[i], WORLD).x / filter_size_map_min) * filter_size_map_min +
+            mid_point.x = floor(pt_world.x / filter_size_map_min) * filter_size_map_min +
                           0.5 * filter_size_map_min;
-            mid_point.y = floor(point3DtoPCLPoint(feats_points[i], WORLD).y / filter_size_map_min) * filter_size_map_min +
+            mid_point.y = floor(pt_world.y / filter_size_map_min) * filter_size_map_min +
                           0.5 * filter_size_map_min;
-            mid_point.z = floor(point3DtoPCLPoint(feats_points[i], WORLD).z / filter_size_map_min) * filter_size_map_min +
+            mid_point.z = floor(pt_world.z / filter_size_map_min) * filter_size_map_min +
                           0.5 * filter_size_map_min;
-            float dist = calc_dist(point3DtoPCLPoint(feats_points[i], WORLD), mid_point);
+            float dist = calc_dist(pt_world, mid_point);
             if (fabs(points_near[0].x - mid_point.x) > 0.5 * filter_size_map_min &&
                 fabs(points_near[0].y - mid_point.y) > 0.5 * filter_size_map_min &&
                 fabs(points_near[0].z - mid_point.z) > 0.5 * filter_size_map_min)
             {
-                PointNoNeedDownsample.push_back(point3DtoPCLPoint(feats_points[i], WORLD));
+                PointNoNeedDownsample.push_back(pt_world);
                 continue;
             }
             for (int readd_i = 0; readd_i < NUM_MATCH_POINTS; readd_i++)
@@ -958,11 +955,11 @@ void map_incremental()
                     break;
                 }
             }
-            if (need_add) PointToAdd.push_back(point3DtoPCLPoint(feats_points[i], WORLD));
+            if (need_add) PointToAdd.push_back(pt_world);
         }
         else
         {
-            PointToAdd.push_back(point3DtoPCLPoint(feats_points[i], WORLD));
+            PointToAdd.push_back(pt_world);
         }
     }
 
@@ -1419,7 +1416,7 @@ int main(int argc, char **argv)
 
             p_imu->Process(Measures, state, feats_undistort, dynamic_init->get_acc_bias(), dynamic_init->get_gyro_bias());
 
-            if (feats_undistort->empty() || (feats_undistort == NULL))
+            if (feats_undistort == nullptr || feats_undistort->empty())
             {
                 first_lidar_time = Measures.lidar_beg_time;
                 p_imu->first_lidar_time = first_lidar_time;
@@ -1640,9 +1637,6 @@ int main(int argc, char **argv)
                     V3D point_this_L(laser_p.x, laser_p.y, laser_p.z);
 
                     V3D point_this = state.offset_R_L_I * point_this_L + state.offset_T_L_I;
-                    M3D var;
-                    calcBodyVar(point_this, 0.02, 0.05, var);
-                    var = state.rot_end * var * state.rot_end.transpose();
                     M3D point_crossmat;
                     point_crossmat << SKEW_SYM_MATRX(point_this);
 
@@ -1930,7 +1924,7 @@ int main(int argc, char **argv)
                         p_imu->imu_need_init_ = true;
                         // flg_reset = true;
                         ikdtree.delete_tree_nodes(&ikdtree.Root_Node);
-                        feats_undistort == NULL;
+                        feats_undistort->clear();
                         continue;
                     }
                 }
@@ -1967,7 +1961,7 @@ int main(int argc, char **argv)
                     p_imu->set_acc_bias_cov(V3D(0.0001, 0.0001, 0.0001));
                     p_imu->imu_need_init_ = true;
                     ikdtree.delete_tree_nodes(&ikdtree.Root_Node);
-                    feats_undistort == NULL;
+                    feats_undistort->clear();
                     // return 0;
                 }
             }
