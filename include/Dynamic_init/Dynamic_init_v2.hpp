@@ -553,11 +553,10 @@ struct InitConfigV2 {
     double cauchy_c2 = 12.59;      // ~chi2_{6, 0.95} for 6-DoF pre-integration residual
     int irls_iters = 3;
 
-    int min_window_frames = 8;
-    int max_window_frames = 25;
-    double target_grav_sigma_deg = 1.85;
-    double target_grav_cond_deg = 1.35;
-    double target_vel_sigma = 0.28;
+    int min_window_frames = 10;       // ~1.0s physical 1/T^2 + MAD sweet spot
+    int max_window_frames = 20;       // ~2.0s bounded latency cap
+    double target_grav_cond_deg = 1.25;  // Fast-handoff gate on conditional sigma_{g|ba}
+    double target_vel_sigma = 0.25;      // Fast-handoff gate on sigma_v0 (m/s)
 };
 
 struct InitResultV2 {
@@ -568,6 +567,11 @@ struct InitResultV2 {
     Eigen::Vector3d bg = Eigen::Vector3d::Zero();
     Eigen::Vector3d ba = Eigen::Vector3d::Zero();
     std::vector<Eigen::Vector3d> velocities_world;
+
+    // Posterior handoff covariances for direct FAST-LIO2 ESIKF initialization
+    Eigen::Matrix2d cov_g_tangent = Eigen::Matrix2d::Identity();
+    Eigen::Matrix3d cov_v0 = Eigen::Matrix3d::Identity();
+    Eigen::Matrix3d cov_ba = Eigen::Matrix3d::Identity() * 0.04;
 
     // Uncertainty diagnostics
     double sigma_grav_deg = 180.0;       // Marginal gravity uncertainty (jointly with ba)
@@ -940,7 +944,7 @@ public:
             res.sigma_grav_cond_deg = res.sigma_grav_deg;
         }
 
-        // Exact marginal covariance of v0 coupling unconstrained u with 2-DoF tangent gravity theta_g
+        // Exact marginal covariances of (theta_g, v0, ba) for FAST-LIO2 handoff
         Eigen::MatrixXd H_uu_inv = H_uu_last.ldlt().solve(Eigen::MatrixXd::Identity(dim_u, dim_u));
         Eigen::Matrix<double, Eigen::Dynamic, 2> K_ug_th =
             H_uu_inv * H_ug_last * (cfg.gravity_norm * Bg);
@@ -948,7 +952,12 @@ public:
             (0.5 * (H_theta + H_theta.transpose()) + 1e-9 * Eigen::Matrix2d::Identity()).inverse();
         Eigen::Matrix3d cov_v0 = H_uu_inv.block<3, 3>(0, 0) +
                                  K_ug_th.topRows<3>() * H_theta_inv * K_ug_th.topRows<3>().transpose();
-        Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig_v(0.5 * (cov_v0 + cov_v0.transpose()));
+        Eigen::Matrix3d cov_ba = H_uu_inv.block<3, 3>(idx_ba, idx_ba) +
+                                 K_ug_th.bottomRows<3>() * H_theta_inv * K_ug_th.bottomRows<3>().transpose();
+        res.cov_g_tangent = 0.5 * (H_theta_inv + H_theta_inv.transpose());
+        res.cov_v0 = 0.5 * (cov_v0 + cov_v0.transpose());
+        res.cov_ba = 0.5 * (cov_ba + cov_ba.transpose());
+        Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig_v(res.cov_v0);
         res.sigma_v0 = std::sqrt(std::max(0.0, eig_v.eigenvalues()(2)));
         return res;
     }
@@ -957,8 +966,7 @@ public:
         if (!res.success) return false;
         if (res.frames_used < cfg.min_window_frames) return false;
         if (res.frames_used >= cfg.max_window_frames) return true;
-        return (res.sigma_grav_deg <= cfg.target_grav_sigma_deg) &&
-               (res.sigma_grav_cond_deg <= cfg.target_grav_cond_deg) &&
+        return (res.sigma_grav_cond_deg <= cfg.target_grav_cond_deg) &&
                (res.sigma_v0 <= cfg.target_vel_sigma);
     }
 };

@@ -156,7 +156,7 @@ def print_summary(data):
             )
 
 
-def emit_latex(data, out_tex: Path):
+def emit_latex(data, out_tex: Path, horizon_rows=None):
     lines = [
         "% Auto-generated IEEEtran benchmark tables for D-LI-Init V2",
         "% Requires \\usepackage{booktabs}",
@@ -170,12 +170,12 @@ def emit_latex(data, out_tex: Path):
         "v2_unreg_ba": "V2 Unreg.~$b_a$",
     }
     proto_specs = [
-        ("PROTO A", "PROTOCOL A", "Standard 2.0\\,s Window ($N=20$, 4-Mode Ablation)", "tab:proto_a"),
-        ("PROTO B", "PROTOCOL B", "Rapid 1.0\\,s Window ($N=10$, Short-Horizon Ablation)", "tab:proto_b"),
-        ("PROTO C", "PROTOCOL C", "Bias-Injected Stress Test ($N=20$, $\\mathbf{b}_a=[0.25,-0.20,0.15]^\\top\\,\\mathrm{m/s^2}$)", "tab:proto_c"),
-        ("PROTO D", "PROTOCOL D", "Observability-Triggered Adaptive Horizon ($N \\le 25$, $\\sigma_g \\le 1.85^\\circ$, $\\sigma_{g|v} \\le 1.35^\\circ$)", "tab:proto_d"),
+        ("PROTO A", "PROTOCOL A", "Standard 2.0\\,s Window ($N=20$, 4-Mode Ablation)", "tab:proto_a", False),
+        ("PROTO B", "PROTOCOL B", "Rapid 1.0\\,s Window ($N=10$, Short-Horizon Ablation)", "tab:proto_b", False),
+        ("PROTO C", "PROTOCOL C", "Bias-Injected Stress Test ($N=20$, $\\mathbf{b}_a=[0.25,-0.20,0.15]^\\top\\,\\mathrm{m/s^2}$)", "tab:proto_c", False),
+        ("PROTO D", "PROTOCOL D", "Occam-Simplified Adaptive Fast-Handoff ($N \\in \\{10, 15, 20\\}$, $\\sigma_{g|b_a} \\le 1.25^\\circ$, $\\sigma_{v_0} \\le 0.25\\,\\mathrm{m/s}$)", "tab:proto_d", True),
     ]
-    for short_p, long_p, caption, label in proto_specs:
+    for short_p, long_p, caption, label, show_n in proto_specs:
         proto = next(
             (k for k in data.keys() if k.upper().startswith(short_p) or k.upper().startswith(long_p)),
             None,
@@ -183,12 +183,14 @@ def emit_latex(data, out_tex: Path):
         if proto is None:
             continue
         groups = [g for g in DATASET_ORDER if g in data[proto]]
-        lines.append(f"\\begin{{table*}}[t]")
+        lines.append("\\begin{table*}[t]")
         lines.append("\\centering")
         lines.append(f"\\caption{{{caption}}}")
-        lines.append("\\begin{tabular}{llccccccc}")
+        col_spec = "llcccccccc" if show_n else "llccccccc"
+        n_hdr = " & $N$ (min--max)" if show_n else ""
+        lines.append(f"\\begin{{tabular}}{{{col_spec}}}")
         lines.append("\\toprule")
-        lines.append("Dataset & Method & $g_{\\text{mean}}$ ($^\\circ$) & $g_{\\text{med}}$ ($^\\circ$) & $g_{\\text{max}}$ ($^\\circ$) & $<2^\\circ$ (\\%) & $e_{v_0}$ (m/s) & $e_{\\|v_0\\|}$ (m/s) & $e_{b_a}$ (m/s$^2$) \\\\")
+        lines.append(f"Dataset & Method & $g_{{\\text{{mean}}}}$ ($^\\circ$) & $g_{{\\text{{med}}}}$ ($^\\circ$) & $g_{{\\text{{max}}}}$ ($^\\circ$) & $<2^\\circ$ (\\%) & $e_{{v_0}}$ (m/s) & $e_{{\\|v_0\\|}}$ (m/s) & $e_{{b_a}}$ (m/s$^2$){n_hdr} \\\\")
         lines.append("\\midrule")
         for gi, grp in enumerate(groups):
             n_clips = max(len(v) for v in data[proto][grp].values())
@@ -200,9 +202,10 @@ def emit_latex(data, out_tex: Path):
                 g_str = f"\\textbf{{{s['g_mean']:.2f}}}" if abs(s["g_mean"] - best_g) < 1e-6 else f"{s['g_mean']:.2f}"
                 v0_str = "---" if s["v0_mean"] is None else f"{s['v0_mean']:.3f}"
                 sp_str = "---" if s["spd_mean"] is None else f"{s['spd_mean']:.3f}"
+                n_col = f" & {s['N_mean']:.1f} ({s['N_min']}--{s['N_max']})" if show_n else ""
                 lines.append(
                     f"{ds_col} & {mode_tex[mode]} & {g_str} & {s['g_med']:.2f} & "
-                    f"{s['g_max']:.2f} & {s['sr2']:.1f} & {v0_str} & {sp_str} & {s['ba_mean']:.3f} \\\\"
+                    f"{s['g_max']:.2f} & {s['sr2']:.1f} & {v0_str} & {sp_str} & {s['ba_mean']:.3f}{n_col} \\\\"
                 )
             if gi + 1 < len(groups):
                 lines.append("\\midrule")
@@ -215,9 +218,10 @@ def emit_latex(data, out_tex: Path):
             s = agg_rows(all_rows)
             v0_str = "---" if s["v0_mean"] is None else f"{s['v0_mean']:.3f}"
             sp_str = "---" if s["spd_mean"] is None else f"{s['spd_mean']:.3f}"
+            n_col = f" & {s['N_mean']:.1f} ({s['N_min']}--{s['N_max']})" if show_n else ""
             lines.append(
                 f"Overall ({s['n']}) & {mode_tex[mode]} & {s['g_mean']:.2f} & {s['g_med']:.2f} & "
-                f"{s['g_max']:.2f} & {s['sr2']:.1f} & {v0_str} & {sp_str} & {s['ba_mean']:.3f} \\\\"
+                f"{s['g_max']:.2f} & {s['sr2']:.1f} & {v0_str} & {sp_str} & {s['ba_mean']:.3f}{n_col} \\\\"
             )
         lines.append("\\bottomrule")
         lines.append("\\end{tabular}")
@@ -225,20 +229,93 @@ def emit_latex(data, out_tex: Path):
         lines.append("\\end{table*}")
         lines.append("")
 
+    if horizon_rows:
+        lines.append("\\begin{table}[t]")
+        lines.append("\\centering")
+        lines.append("\\caption{Horizon Sensitivity Across 64 Real-World Clips ($N \\in \\{6, 8, 10, 15, 20\\}$)}")
+        lines.append("\\begin{tabular}{cccccc}")
+        lines.append("\\toprule")
+        lines.append("$N$ & Method & $g_{\\text{mean}}$ ($^\\circ$) & $g_{\\text{med}}$ ($^\\circ$) & $<2^\\circ$ (\\%) & $e_{v_0}$ (m/s) \\\\")
+        lines.append("\\midrule")
+        ns_sorted = sorted(set(n for n, _ in horizon_rows.keys()))
+        for ni, n_val in enumerate(ns_sorted):
+            for mode in ["v1_baseline", "v2_full"]:
+                rows = horizon_rows.get((n_val, mode), [])
+                if not rows:
+                    continue
+                s = agg_rows(rows)
+                v0_str = "---" if s["v0_mean"] is None else f"{s['v0_mean']:.3f}"
+                n_col = f"\\multirow{{2}}{{*}}{{{n_val}}}" if mode == "v1_baseline" else ""
+                lines.append(f"{n_col} & {mode_tex[mode]} & {s['g_mean']:.2f} & {s['g_med']:.2f} & {s['sr2']:.1f} & {v0_str} \\\\")
+            if ni + 1 < len(ns_sorted):
+                lines.append("\\midrule")
+        lines.append("\\bottomrule")
+        lines.append("\\end{tabular}")
+        lines.append("\\label{tab:horizon_sweep}")
+        lines.append("\\end{table}")
+        lines.append("")
+
     out_tex.parent.mkdir(parents=True, exist_ok=True)
     out_tex.write_text("\n".join(lines))
     print(f"\nWrote LaTeX tables to {out_tex}")
 
 
+def parse_horizon_file(path: Path):
+    horizon = defaultdict(list)
+    with open(path) as f:
+        for raw in f:
+            m = LINE_RE.match(raw.strip())
+            if not m:
+                continue
+            row = {
+                "clip": m.group(1),
+                "mode": m.group(2),
+                "ok": int(m.group(3)),
+                "N": int(m.group(4)),
+                "g_p0": float(m.group(5)),
+                "g_err": float(m.group(6)),
+                "v0_err": float(m.group(7)),
+                "spd_err": float(m.group(8)),
+                "ba_err": float(m.group(9)),
+                "sig_g": float(m.group(10)),
+                "sig_gc": float(m.group(11)),
+                "sig_v": float(m.group(12)),
+                "time": float(m.group(13)),
+            }
+            horizon[(row["N"], row["mode"])].append(row)
+    return horizon
+
+
+def print_horizon_summary(horizon):
+    print("\n## Horizon Sensitivity Sweep (Overall n=64)")
+    print("| `N` | Mode | `g_mean` (°) | `g_med` (°) | `g_p90` (°) | `g_max` (°) | `<2°` (%) | `v0_err` | `spd_err` | Time (ms) |")
+    print("| :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+    for n_val in sorted(set(n for n, _ in horizon.keys())):
+        for mode in ["v1_baseline", "v2_full"]:
+            rows = horizon.get((n_val, mode), [])
+            if not rows:
+                continue
+            s = agg_rows(rows)
+            print(
+                f"| {n_val} | `{mode}` | {s['g_mean']:.3f} | {s['g_med']:.3f} | {s['g_p90']:.3f} | "
+                f"{s['g_max']:.3f} | {s['sr2']:.1f}% | {fmt_opt(s['v0_mean'])} | "
+                f"{fmt_opt(s['spd_mean'])} | {s['time_mean']:.1f} |"
+            )
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("input", type=Path)
+    parser.add_argument("--horizon", type=Path, default=None)
     parser.add_argument("--latex", type=Path, default=None)
     args = parser.parse_args()
     data = parse_file(args.input)
     print_summary(data)
+    horizon = parse_horizon_file(args.horizon) if args.horizon else None
+    if horizon:
+        print_horizon_summary(horizon)
     if args.latex:
-        emit_latex(data, args.latex)
+        emit_latex(data, args.latex, horizon)
 
 
 if __name__ == "__main__":

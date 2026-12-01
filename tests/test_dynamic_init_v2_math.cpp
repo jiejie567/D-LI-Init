@@ -179,10 +179,43 @@ void testMAPAccelerometerBiasAndDegeneracy() {
     assert(r2d_unreg.success);
     assert(r2d.ba.norm() < r2d_unreg.ba.norm());
 
-    // Observability diagnostics: conditional <= marginal, and 3D < planar marginal sigma_grav
+    // Observability & subspace covariance handoff checks:
+    // 1) Conditional <= marginal sigma_grav, and 3D rotation reduces coupled sigma_grav
     assert(r3d.sigma_grav_cond_deg <= r3d.sigma_grav_deg + 1e-6);
     assert(r2d.sigma_grav_cond_deg <= r2d.sigma_grav_deg + 1e-6);
     assert(r3d.sigma_grav_deg < r2d.sigma_grav_deg);
+
+    // 2) Posterior handoff covariances are finite & SPD
+    SelfAdjointEigenSolver<Matrix2d> eig_g3(r3d.cov_g_tangent);
+    SelfAdjointEigenSolver<Matrix3d> eig_v3(r3d.cov_v0);
+    SelfAdjointEigenSolver<Matrix3d> eig_ba2(r2d.cov_ba);
+    SelfAdjointEigenSolver<Matrix3d> eig_ba3(r3d.cov_ba);
+    assert(r3d.cov_g_tangent.allFinite() && eig_g3.eigenvalues()(0) > 0.0);
+    assert(r3d.cov_v0.allFinite() && eig_v3.eigenvalues()(0) > 0.0);
+    assert(r2d.cov_ba.allFinite() && eig_ba2.eigenvalues()(0) > 0.0);
+    assert(r3d.cov_ba.allFinite() && eig_ba3.eigenvalues()(0) > 0.0);
+
+    // 3) Under planar motion, vertical ba variance (along gravity) shrinks well below prior,
+    //    while horizontal ba uncertainty stays larger than 3D for downstream FAST-LIO2 refinement
+    Vector3d g_hat_2d = d2d.states.front().R_I.transpose() * r2d.g_world.normalized();
+    Vector3d g_hat_3d = d3d.states.front().R_I.transpose() * r3d.g_world.normalized();
+    double var_ba_vert_2d = g_hat_2d.dot(r2d.cov_ba * g_hat_2d);
+    assert(var_ba_vert_2d < cfg.sigma_ba_prior * cfg.sigma_ba_prior * 0.5);
+    auto Bg2 = tangentBasis(g_hat_2d);
+    auto Bg3 = tangentBasis(g_hat_3d);
+    double horiz_max_2d = SelfAdjointEigenSolver<Matrix2d>(Bg2.transpose() * r2d.cov_ba * Bg2).eigenvalues()(1);
+    double horiz_max_3d = SelfAdjointEigenSolver<Matrix2d>(Bg3.transpose() * r3d.cov_ba * Bg3).eigenvalues()(1);
+    assert(horiz_max_2d > horiz_max_3d);
+
+    // 4) Fast-handoff gate triggers on conditional sigma_{g|ba} & sigma_v0 without stalling on ba
+    InitResultV2 r_fast = r2d;
+    r_fast.frames_used = 12;
+    r_fast.sigma_grav_deg = 3.5;  // coupled horizontal ba still unexcited
+    r_fast.sigma_grav_cond_deg = 0.9;
+    r_fast.sigma_v0 = 0.15;
+    assert(DynamicInitializerV2::isObservabilitySatisfied(r_fast, cfg));
+    r_fast.sigma_grav_cond_deg = 1.6;
+    assert(!DynamicInitializerV2::isObservabilitySatisfied(r_fast, cfg));
 
     std::cout << "[PASS] MAP ba recovery (3D ba_err=" << ba_err_3d
               << " m/s^2, g_err=" << g_err_3d << " deg vs V1 " << g_err_v1

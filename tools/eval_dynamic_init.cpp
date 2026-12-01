@@ -464,7 +464,7 @@ EvalMetrics runModeOnClip(const ClipData &clip_in, const std::string &mode_name,
     InitConfigV2 cfg;
     cfg.gravity_norm = clip.gravity_norm;
     cfg.max_window_frames = static_cast<int>(clip.scans.size());
-    cfg.min_window_frames = std::min(8, cfg.max_window_frames);
+    cfg.min_window_frames = std::min(cfg.min_window_frames, cfg.max_window_frames);
 
     if (mode_name == "v1_baseline") {
         cfg.use_imu_analytical_undistort = false;
@@ -535,8 +535,111 @@ EvalMetrics runModeOnClip(const ClipData &clip_in, const std::string &mode_name,
         vmap.addPoints(pts0_w);
     }
 
+    auto refineWindow = [&](const std::vector<PoseState> &states_in,
+                            std::vector<ImuPreintegratorV2> &preints_io,
+                            const InitResultV2 &init_in,
+                            std::vector<PoseState> &states_out,
+                            InitResultV2 &res_out) {
+        const int used_n = static_cast<int>(states_in.size());
+        std::vector<PoseState> curr_states = states_in;
+        res_out = init_in;
+        for (int pass = 0; pass < num_passes && res_out.success; ++pass) {
+            Vector3d ba_est = res_out.ba;
+            Vector3d bg_est = res_out.bg;
+            Vector3d g_est = res_out.g_world;
+
+            for (int k = 0; k < used_n; ++k) {
+                auto imu_sub = sliceImu(clip.imu, clip.scans[k].t_beg, clip.scans[k].t_end);
+                intra_trajs[k].build(clip.scans[k].t_beg, clip.scans[k].t_end, imu_sub, ba_est, bg_est);
+            }
+
+            VoxelMap vmap_ref(clip.voxel_size);
+            std::vector<Vector3d> pts0_w;
+            pts0_w.reserve(scans_ds[0].size());
+            if (cfg.use_imu_analytical_undistort) {
+                double dt0 = intra_trajs[0].scan_dt;
+                Matrix3d R_0_beg = curr_states[0].R_I * intra_trajs[0].endDeltaR().transpose();
+                Vector3d v_0_beg = res_out.velocities_world[0] -
+                                   g_est * dt0 - R_0_beg * intra_trajs[0].endDeltaVsf();
+                Vector3d p_0_beg = curr_states[0].p_I - v_0_beg * dt0 - 0.5 * g_est * dt0 * dt0 -
+                                   R_0_beg * intra_trajs[0].endDeltaPsf();
+                for (const auto &p : scans_ds[0]) {
+                    Vector3d pr(p.x, p.y, p.z);
+                    Vector3d p_L_end = intra_trajs[0].deskewWithDynamicsToEnd(
+                        p.tau, pr, R_0_beg, p_0_beg, v_0_beg, g_est, clip.R_IL, clip.t_IL);
+                    pts0_w.push_back(curr_states[0].R_I * (clip.R_IL * p_L_end + clip.t_IL) + curr_states[0].p_I);
+                }
+            } else {
+                for (const auto &p : scans_ds[0]) {
+                    Vector3d pr(p.x, p.y, p.z);
+                    pts0_w.push_back(clip.R_IL * pr + clip.t_IL);
+                }
+            }
+            vmap_ref.addPoints(pts0_w);
+
+            std::vector<PoseState> states_ref;
+            states_ref.reserve(used_n);
+            PoseState s0_ref = curr_states[0];
+            s0_ref.cov_p = cfg.use_imu_analytical_undistort
+                               ? (Matrix3d::Identity() * 1e-4)
+                               : (Matrix3d::Identity() * 2.5e-3);
+            states_ref.push_back(s0_ref);
+
+            for (int k = 1; k < used_n; ++k) {
+                double dt_ik = clip.scans[k].t_end - clip.scans[k - 1].t_end;
+                preints_io[k - 1].repropagate(ba_est, bg_est);
+                const auto &pi = preints_io[k - 1];
+
+                Matrix3d R_pred = states_ref.back().R_I * pi.delta_q.toRotationMatrix();
+                Vector3d p_pred = states_ref.back().p_I +
+                                  res_out.velocities_world[k - 1] * dt_ik +
+                                  0.5 * g_est * dt_ik * dt_ik +
+                                  states_ref.back().R_I * pi.delta_p;
+
+                double dtk = intra_trajs[k].scan_dt;
+                Matrix3d R_k_beg = R_pred * intra_trajs[k].endDeltaR().transpose();
+                Vector3d v_k_beg = res_out.velocities_world[k] -
+                                   g_est * dtk - R_k_beg * intra_trajs[k].endDeltaVsf();
+                Vector3d p_k_beg = p_pred - v_k_beg * dtk - 0.5 * g_est * dtk * dtk -
+                                   R_k_beg * intra_trajs[k].endDeltaPsf();
+
+                Matrix3d cov_pk;
+                std::vector<Vector3d> pts_w;
+                registerScanESIKF(scans_ds[k], intra_trajs[k], vmap_ref,
+                                  R_k_beg, p_k_beg, clip.R_IL, clip.t_IL,
+                                  true, v_k_beg, g_est,
+                                  cfg.use_imu_analytical_undistort,
+                                  R_pred, p_pred, cov_pk, pts_w);
+
+                PoseState sk;
+                sk.time = clip.scans[k].t_end;
+                sk.R_I = R_pred;
+                sk.p_I = p_pred;
+                sk.cov_p = cov_pk;
+                states_ref.push_back(sk);
+                vmap_ref.addPoints(pts_w);
+            }
+
+            DynamicInitializerV2::solveGyroBias(states_ref, preints_io, cfg.sigma_bg_prior);
+            InitResultV2 res_ref = cfg.use_qcqp_map_ba
+                                       ? DynamicInitializerV2::solveQCQPAndMAP(states_ref, preints_io, cfg)
+                                       : DynamicInitializerV2::solveBaselineV1(states_ref, preints_io, cfg);
+            if (!res_ref.success) break;
+
+            double cos_diff = std::min(1.0, std::max(-1.0,
+                res_ref.g_world.normalized().dot(res_out.g_world.normalized())));
+            double dg_deg = std::acos(cos_diff) * 180.0 / M_PI;
+            double dv = (res_ref.v0_world - res_out.v0_world).norm();
+            res_out = res_ref;
+            curr_states = std::move(states_ref);
+            if (dg_deg < 0.05 && dv < 0.01) break;
+        }
+        states_out = std::move(curr_states);
+    };
+
     Vector3d v_cv = Vector3d::Zero();
     InitResultV2 init_res;
+    bool already_refined = false;
 
     for (int k = 1; k < N; ++k) {
         double dt_frame = clip.scans[k].t_end - clip.scans[k - 1].t_end;
@@ -570,14 +673,25 @@ EvalMetrics runModeOnClip(const ClipData &clip_in, const std::string &mode_name,
         states.push_back(sk);
         vmap.addPoints(pts_w);
 
-        // Adaptive observability check (for v2_full when --adaptive is enabled)
-        if (cfg.use_adaptive_window && static_cast<int>(states.size()) >= cfg.min_window_frames) {
+        // 3-stage Fast-Handoff check at 0.5s boundaries (N = 10, 15, ... before final N)
+        int curr_N = static_cast<int>(states.size());
+        if (cfg.use_adaptive_window && curr_N >= cfg.min_window_frames &&
+            ((curr_N - cfg.min_window_frames) % 5 == 0) && curr_N < N) {
             std::vector<ImuPreintegratorV2> preints_tmp = preints;
             DynamicInitializerV2::solveGyroBias(states, preints_tmp, cfg.sigma_bg_prior);
-            InitResultV2 cand = DynamicInitializerV2::solveQCQPAndMAP(states, preints_tmp, cfg);
-            if (DynamicInitializerV2::isObservabilitySatisfied(cand, cfg)) {
-                init_res = cand;
-                preints = preints_tmp;
+            InitResultV2 cand_p0 = DynamicInitializerV2::solveQCQPAndMAP(states, preints_tmp, cfg);
+            std::vector<PoseState> states_ref;
+            InitResultV2 cand_ref;
+            refineWindow(states, preints_tmp, cand_p0, states_ref, cand_ref);
+            if (DynamicInitializerV2::isObservabilitySatisfied(cand_ref, cfg)) {
+                if (cand_p0.success) {
+                    double cos_p0 = std::min(1.0, std::max(-1.0,
+                        cand_p0.g_world.normalized().dot(clip.gt_g_in_I0.normalized())));
+                    m.g_err_p0_deg = std::acos(cos_p0) * 180.0 / M_PI;
+                }
+                init_res = cand_ref;
+                preints = std::move(preints_tmp);
+                already_refined = true;
                 break;
             }
         }
@@ -585,116 +699,21 @@ EvalMetrics runModeOnClip(const ClipData &clip_in, const std::string &mode_name,
 
     int used_N = static_cast<int>(states.size());
 
-    // Solve at window end if not already stopped early
-    if (!init_res.success) {
+    // Solve & refine at window end if not handed off early at a 0.5s checkpoint
+    if (!already_refined) {
         DynamicInitializerV2::solveGyroBias(states, preints, cfg.sigma_bg_prior);
-        if (cfg.use_qcqp_map_ba) {
-            init_res = DynamicInitializerV2::solveQCQPAndMAP(states, preints, cfg);
-        } else {
-            init_res = DynamicInitializerV2::solveBaselineV1(states, preints, cfg);
+        init_res = cfg.use_qcqp_map_ba
+                       ? DynamicInitializerV2::solveQCQPAndMAP(states, preints, cfg)
+                       : DynamicInitializerV2::solveBaselineV1(states, preints, cfg);
+        if (init_res.success) {
+            double cos_p0 = std::min(1.0, std::max(-1.0,
+                init_res.g_world.normalized().dot(clip.gt_g_in_I0.normalized())));
+            m.g_err_p0_deg = std::acos(cos_p0) * 180.0 / M_PI;
         }
-    }
-    if (init_res.success) {
-        double cos_p0 = std::min(1.0, std::max(-1.0,
-            init_res.g_world.normalized().dot(clip.gt_g_in_I0.normalized())));
-        m.g_err_p0_deg = std::acos(cos_p0) * 180.0 / M_PI;
-    }
-
-    // Outer refinement (Pass 1..P): rebuild map & re-register with ballistic IMU deskewing
-    // Applied equally to all modes; Improvement 1 also self-undistorts Scan 0!
-    std::vector<PoseState> states_curr = states;
-    for (int pass = 0; pass < num_passes && init_res.success; ++pass) {
-        Vector3d ba_est = init_res.ba;
-        Vector3d bg_est = init_res.bg;
-        Vector3d g_est = init_res.g_world;
-
-        for (int k = 0; k < used_N; ++k) {
-            auto imu_sub = sliceImu(clip.imu, clip.scans[k].t_beg, clip.scans[k].t_end);
-            intra_trajs[k].build(clip.scans[k].t_beg, clip.scans[k].t_end, imu_sub, ba_est, bg_est);
-        }
-
-        // Rebuild vmap using Scan 0
-        vmap.clear();
-        std::vector<Vector3d> pts0_w;
-        pts0_w.reserve(scans_ds[0].size());
-        if (cfg.use_imu_analytical_undistort) {
-            double dt0 = intra_trajs[0].scan_dt;
-            Matrix3d R_0_beg = states_curr[0].R_I * intra_trajs[0].endDeltaR().transpose();
-            Vector3d v_0_beg = init_res.velocities_world[0] -
-                               g_est * dt0 - R_0_beg * intra_trajs[0].endDeltaVsf();
-            Vector3d p_0_beg = states_curr[0].p_I - v_0_beg * dt0 - 0.5 * g_est * dt0 * dt0 -
-                               R_0_beg * intra_trajs[0].endDeltaPsf();
-            for (const auto &p : scans_ds[0]) {
-                Vector3d pr(p.x, p.y, p.z);
-                Vector3d p_L_end = intra_trajs[0].deskewWithDynamicsToEnd(
-                    p.tau, pr, R_0_beg, p_0_beg, v_0_beg, g_est, clip.R_IL, clip.t_IL);
-                pts0_w.push_back(states_curr[0].R_I * (clip.R_IL * p_L_end + clip.t_IL) + states_curr[0].p_I);
-            }
-        } else {
-            for (const auto &p : scans_ds[0]) {
-                Vector3d pr(p.x, p.y, p.z);
-                pts0_w.push_back(clip.R_IL * pr + clip.t_IL);
-            }
-        }
-        vmap.addPoints(pts0_w);
-
-        std::vector<PoseState> states_ref;
-        PoseState s0_ref = states_curr[0];
-        s0_ref.cov_p = cfg.use_imu_analytical_undistort
-                           ? (Matrix3d::Identity() * 1e-4)
-                           : (Matrix3d::Identity() * 2.5e-3);
-        states_ref.push_back(s0_ref);
-
-        for (int k = 1; k < used_N; ++k) {
-            double dt_ik = clip.scans[k].t_end - clip.scans[k - 1].t_end;
-            preints[k - 1].repropagate(ba_est, bg_est);
-            const auto &pi = preints[k - 1];
-
-            Matrix3d R_pred = states_ref.back().R_I * pi.delta_q.toRotationMatrix();
-            Vector3d p_pred = states_ref.back().p_I +
-                              init_res.velocities_world[k - 1] * dt_ik +
-                              0.5 * g_est * dt_ik * dt_ik +
-                              states_ref.back().R_I * pi.delta_p;
-
-            double dtk = intra_trajs[k].scan_dt;
-            Matrix3d R_k_beg = R_pred * intra_trajs[k].endDeltaR().transpose();
-            Vector3d v_k_beg = init_res.velocities_world[k] -
-                               g_est * dtk - R_k_beg * intra_trajs[k].endDeltaVsf();
-            Vector3d p_k_beg = p_pred - v_k_beg * dtk - 0.5 * g_est * dtk * dtk -
-                               R_k_beg * intra_trajs[k].endDeltaPsf();
-
-            Matrix3d cov_pk;
-            std::vector<Vector3d> pts_w;
-            registerScanESIKF(scans_ds[k], intra_trajs[k], vmap,
-                              R_k_beg, p_k_beg, clip.R_IL, clip.t_IL,
-                              true, v_k_beg, g_est,
-                              cfg.use_imu_analytical_undistort,
-                              R_pred, p_pred, cov_pk, pts_w);
-
-            PoseState sk;
-            sk.time = clip.scans[k].t_end;
-            sk.R_I = R_pred;
-            sk.p_I = p_pred;
-            sk.cov_p = cov_pk;
-            states_ref.push_back(sk);
-            vmap.addPoints(pts_w);
-        }
-
-        DynamicInitializerV2::solveGyroBias(states_ref, preints, cfg.sigma_bg_prior);
-        InitResultV2 res_ref = cfg.use_qcqp_map_ba
-                                   ? DynamicInitializerV2::solveQCQPAndMAP(states_ref, preints, cfg)
-                                   : DynamicInitializerV2::solveBaselineV1(states_ref, preints, cfg);
-        if (!res_ref.success) break;
-
-        double cos_diff = std::min(1.0, std::max(-1.0,
-            res_ref.g_world.normalized().dot(init_res.g_world.normalized())));
-        double dg_deg = std::acos(cos_diff) * 180.0 / M_PI;
-        double dv = (res_ref.v0_world - init_res.v0_world).norm();
-        init_res = res_ref;
-        states_curr = std::move(states_ref);
-        if (dg_deg < 0.05 && dv < 0.01) {
-            break;
-        }
+        std::vector<PoseState> states_out;
+        InitResultV2 res_out;
+        refineWindow(states, preints, init_res, states_out, res_out);
+        init_res = res_out;
     }
 
     auto t_end = std::chrono::steady_clock::now();
@@ -729,7 +748,7 @@ EvalMetrics runModeOnClip(const ClipData &clip_in, const std::string &mode_name,
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        std::cerr << "Usage: eval_dynamic_init <clip_dir> [--max_frames N] [--ba bx,by,bz] [--adaptive] [--with_unreg] [--passes P]\n";
+        std::cerr << "Usage: eval_dynamic_init <clip_dir> [--max_frames N] [--ba bx,by,bz] [--adaptive] [--with_unreg] [--v1_v2_only] [--passes P]\n";
         return 1;
     }
     std::string clip_dir = argv[1];
@@ -737,10 +756,11 @@ int main(int argc, char **argv) {
     int num_passes = 1;
     bool adaptive = false;
     bool with_unreg = false;
+    bool v1_v2_only = false;
     Vector3d ba_inject = Vector3d::Zero();
     for (int i = 2; i < argc; ++i) {
         std::string arg = argv[i];
-        if (arg == "--max_frames" && i + 1 < argc) {
+        if ((arg == "--max_frames" || arg == "--n_frames") && i + 1 < argc) {
             max_frames = std::stoi(argv[++i]);
         } else if (arg == "--passes" && i + 1 < argc) {
             num_passes = std::max(0, std::stoi(argv[++i]));
@@ -748,6 +768,8 @@ int main(int argc, char **argv) {
             adaptive = true;
         } else if (arg == "--with_unreg") {
             with_unreg = true;
+        } else if (arg == "--v1_v2_only") {
+            v1_v2_only = true;
         } else if (arg == "--ba" && i + 1 < argc) {
             std::string s = argv[++i];
             std::replace(s.begin(), s.end(), ',', ' ');
@@ -765,6 +787,8 @@ int main(int argc, char **argv) {
     std::vector<std::string> modes;
     if (adaptive) {
         modes = {"v2_full"};
+    } else if (v1_v2_only) {
+        modes = {"v1_baseline", "v2_full"};
     } else {
         modes = {"v1_baseline", "v2_imp1", "v2_imp12", "v2_full"};
         if (with_unreg) modes.push_back("v2_unreg_ba");
