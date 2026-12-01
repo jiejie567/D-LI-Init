@@ -27,6 +27,7 @@
 #include <sensor_msgs/PointCloud2.h>
 #include <lidar_imu_init/States.h>
 #include <geometry_msgs/Vector3.h>
+#include <Dynamic_init/Dynamic_init_v2.hpp>
 #include "integration_base.hpp"
 
 /// *************Preconfiguration
@@ -77,6 +78,15 @@ class ImuProcess
   bool   LO_MODE = true;
   bool   LIO_MODE = true;
   bool Dynamic_init_done = true;
+
+  // D-LI-Init V2 live integration state
+  bool use_v2_init = false;
+  bool v2_has_scan0_state = false;
+  V3D v2_scan0_v0 = Zero3d;
+  V3D v2_scan0_g = V3D(0, 0, -G_m_s2);
+  V3D v2_scan0_ba = Zero3d;
+  V3D v2_scan0_bg = Zero3d;
+  std::shared_ptr<dli_init_v2::ImuPreintegratorV2> tmp_pre_integration_v2;
   
   double IMU_mean_acc_norm;
   double frame_dt = 0.0;
@@ -87,6 +97,91 @@ class ImuProcess
   V3D gyr_0;
   vector<GYR_> GYR_pose;
   std::shared_ptr<IntegrationBase> tmp_pre_integration;
+
+  std::vector<dli_init_v2::ImuSample> collectImuSamplesV2(
+      const std::deque<sensor_msgs::ImuConstPtr> &q,
+      const sensor_msgs::ImuConstPtr &prev_imu) const {
+    double acc_scale = (IMU_mean_acc_norm > 1e-6) ? (G_m_s2 / IMU_mean_acc_norm) : 1.0;
+    std::vector<dli_init_v2::ImuSample> out;
+    out.reserve(q.size() + 1);
+    auto append_msg = [&](const sensor_msgs::ImuConstPtr &m) {
+      if (!m) return;
+      dli_init_v2::ImuSample s;
+      s.stamp = m->header.stamp.toSec();
+      if (s.stamp <= 0.0) return;
+      s.acc << m->linear_acceleration.x * acc_scale,
+               m->linear_acceleration.y * acc_scale,
+               m->linear_acceleration.z * acc_scale;
+      s.gyr << m->angular_velocity.x,
+               m->angular_velocity.y,
+               m->angular_velocity.z;
+      if (out.empty() || s.stamp > out.back().stamp + 1e-9) {
+        out.push_back(s);
+      }
+    };
+    append_msg(prev_imu);
+    for (const auto &m : q) append_msg(m);
+    return out;
+  }
+
+  std::shared_ptr<dli_init_v2::ImuPreintegratorV2> buildIntervalPreintegrationV2(
+      const std::vector<dli_init_v2::ImuSample> &samples,
+      double t0, double t1, const V3D &ba, const V3D &bg) const {
+    auto sampleAt = [&](double t) -> dli_init_v2::ImuSample {
+      if (samples.empty()) {
+        dli_init_v2::ImuSample s;
+        s.stamp = t;
+        return s;
+      }
+      if (t <= samples.front().stamp) {
+        auto s = samples.front();
+        s.stamp = t;
+        return s;
+      }
+      if (t >= samples.back().stamp) {
+        auto s = samples.back();
+        s.stamp = t;
+        return s;
+      }
+      auto it = std::lower_bound(samples.begin(), samples.end(), t,
+          [](const dli_init_v2::ImuSample &a, double tv) { return a.stamp < tv; });
+      if (it == samples.begin()) {
+        auto s = *it;
+        s.stamp = t;
+        return s;
+      }
+      const auto &p1 = *it;
+      const auto &p0 = *(it - 1);
+      double denom = p1.stamp - p0.stamp;
+      double alpha = (denom > 1e-9) ? (t - p0.stamp) / denom : 0.0;
+      dli_init_v2::ImuSample s;
+      s.stamp = t;
+      s.acc = (1.0 - alpha) * p0.acc + alpha * p1.acc;
+      s.gyr = (1.0 - alpha) * p0.gyr + alpha * p1.gyr;
+      return s;
+    };
+    auto s0 = sampleAt(t0);
+    // Calibrated continuous-time IMU noise densities for V2 preintegration
+    // (mapping/acc_cov & mapping/gyr_cov are inflated discrete-step ESIKF covariances).
+    const double acc_n = 0.08;
+    const double gyr_n = 0.008;
+    const double ba_w = 5e-4;
+    const double bg_w = 1e-4;
+    auto pi = std::make_shared<dli_init_v2::ImuPreintegratorV2>(
+        s0.acc, s0.gyr, ba, bg, acc_n, gyr_n, ba_w, bg_w);
+    double t_prev = t0;
+    for (const auto &s : samples) {
+      if (s.stamp > t0 + 1e-7 && s.stamp < t1 - 1e-7) {
+        pi->push_back(s.stamp - t_prev, s.acc, s.gyr);
+        t_prev = s.stamp;
+      }
+    }
+    auto s1 = sampleAt(t1);
+    if (t1 > t_prev + 1e-7) {
+      pi->push_back(t1 - t_prev, s1.acc, s1.gyr);
+    }
+    return pi;
+  }
 
 private:
   void IMU_init(const MeasureGroup &meas, StatesGroup &state, int &N);
@@ -143,6 +238,7 @@ void ImuProcess::Reset()
   IMUpose.clear();
   last_imu_.reset(new sensor_msgs::Imu());
   cur_pcl_un_.reset(new PointCloudXYZI());
+  tmp_pre_integration_v2.reset();
 }
 
 void ImuProcess::set_extrinsic(const V3D &transl, const M3D &rot)
@@ -308,6 +404,10 @@ void ImuProcess::Forward_propagation_with_imu(const MeasureGroup &meas, StatesGr
         gyr_0.y() = meas.imu.back()->angular_velocity.y;
         gyr_0.z() = meas.imu.back()->angular_velocity.z;
         tmp_pre_integration = std::make_shared<IntegrationBase>(Zero3d, Zero3d, Zero3d, Zero3d);
+        if (use_v2_init) {
+          last_lidar_end_time_ = pcl_end_time;
+          tmp_pre_integration_v2.reset();
+        }
         return;
     }
     else
@@ -395,6 +495,45 @@ void ImuProcess::Forward_propagation_with_imu(const MeasureGroup &meas, StatesGr
         double note = pcl_end_time > imu_end_time ? 1.0 : -1.0;
         dt = note * (pcl_end_time - imu_end_time);
         rot_end = R_imu * Exp(V3D(note * angvel_avr), dt);
+
+        if (use_v2_init) {
+          V3D p_I_0 = state_inout.pos_end;
+          double t_prev_end = (last_lidar_end_time_ > 0.0) ? last_lidar_end_time_ : pcl_beg_time;
+          double dt_interval = std::max(0.0, pcl_end_time - t_prev_end);
+          auto imu_v2 = collectImuSamplesV2(meas.imu, last_imu_);
+          tmp_pre_integration_v2 = buildIntervalPreintegrationV2(
+              imu_v2, t_prev_end, pcl_end_time, Zero3d, Zero3d);
+
+          dli_init_v2::IntraScanImuTrajectory intra_traj;
+          intra_traj.build(pcl_beg_time, pcl_end_time, imu_v2, Zero3d, Zero3d);
+
+          M3D R_I_0 = rot_end * intra_traj.endDeltaR().transpose();
+          V3D p_I_end = p_I_0 + state_inout.vel_end * dt_interval;
+          state_inout.rot_end = rot_end;
+          state_inout.pos_end = p_I_end;
+          state_inout.cov.setZero();
+          state_inout.cov.block<3, 3>(0, 0) = M3D::Identity() * 0.02;
+          state_inout.cov.block<3, 3>(3, 3) = M3D::Identity() * 0.25;
+          state_inout.cov.block<6, 6>(6, 6) = Eigen::Matrix<double, 6, 6>::Identity() * 1e-9;
+          state_inout.cov.block<12, 12>(12, 12) = Eigen::Matrix<double, 12, 12>::Identity() * 1e-6;
+
+          last_imu_ = meas.imu.back();
+          last_lidar_end_time_ = pcl_end_time;
+
+          for (size_t pi = 0; pi < pcl_out.points.size(); ++pi) {
+            auto &pt = pcl_out.points[pi];
+            double tau = static_cast<double>(pt.curvature) / 1000.0;
+            V3D p_raw(pt.x, pt.y, pt.z);
+            V3D p_comp = intra_traj.deskewPass0ToEnd(
+                tau, p_raw, R_I_0, p_I_0, rot_end, p_I_end,
+                state_inout.offset_R_L_I, state_inout.offset_T_L_I, true);
+            pt.x = p_comp(0);
+            pt.y = p_comp(1);
+            pt.z = p_comp(2);
+          }
+          return;
+        }
+
         pos_imu = pos_imu + note * rot_end * vel_imu * dt;
         // state_inout.vel_end = state_inout.rot_end.transpose() * rot_end * vel_imu;
         state_inout.rot_end = rot_end;    //imu
@@ -568,6 +707,13 @@ void ImuProcess::propagation_and_undist(const MeasureGroup &meas, StatesGroup &s
   state_inout.pos_end = pos_imu + note * vel_imu * dt + note * 0.5 * acc_imu * dt * dt;
 
 
+  if (use_v2_init) {
+    double t_prev_end = (last_lidar_end_time_ > 0.0) ? last_lidar_end_time_ : pcl_beg_time;
+    auto imu_v2 = collectImuSamplesV2(meas.imu, last_imu_);
+    tmp_pre_integration_v2 = buildIntervalPreintegrationV2(
+        imu_v2, t_prev_end, pcl_end_time, state_inout.bias_a, state_inout.bias_g);
+  }
+
   last_imu_ = meas.imu.back();
   last_lidar_end_time_ = pcl_end_time;
 
@@ -638,13 +784,41 @@ void ImuProcess::Process(const MeasureGroup &meas, StatesGroup &state, PointClou
         }else{
             cout << endl;
             printf(BOLDMAGENTA "[Refinement] Switch to LIO mode, iteration begins.\n\n" RESET);
-            last_imu_   = meas.imu.back();
             imu_need_init_ = false;
             cov_acc = cov_acc_scale;
             cov_gyr = cov_gyr_scale;
             if(!LIO_MODE){
                 *pcl_un_ = *(meas.lidar);
+                if (use_v2_init && v2_has_scan0_state && !pcl_un_->empty()) {
+                  sort(pcl_un_->points.begin(), pcl_un_->points.end(), time_list);
+                  double pcl_beg_time = meas.lidar_beg_time;
+                  double pcl_end_time = pcl_beg_time + pcl_un_->points.back().curvature / 1000.0;
+                  auto imu_v2 = collectImuSamplesV2(meas.imu, last_imu_);
+                  dli_init_v2::IntraScanImuTrajectory traj0;
+                  traj0.build(pcl_beg_time, pcl_end_time, imu_v2, v2_scan0_ba, v2_scan0_bg);
+                  double dt0 = traj0.scan_dt;
+                  M3D R_0_beg = Eye3d * traj0.endDeltaR().transpose();
+                  V3D v_0_beg = v2_scan0_v0 - v2_scan0_g * dt0 - R_0_beg * traj0.endDeltaVsf();
+                  V3D p_0_beg = -v_0_beg * dt0 - 0.5 * v2_scan0_g * dt0 * dt0 -
+                                R_0_beg * traj0.endDeltaPsf();
+                  for (size_t pi = 0; pi < pcl_un_->points.size(); ++pi) {
+                    auto &pt = pcl_un_->points[pi];
+                    double tau = static_cast<double>(pt.curvature) / 1000.0;
+                    V3D p_raw(pt.x, pt.y, pt.z);
+                    V3D p_comp = traj0.deskewWithDynamicsToEnd(
+                        tau, p_raw, R_0_beg, p_0_beg, v_0_beg, v2_scan0_g,
+                        state.offset_R_L_I, state.offset_T_L_I);
+                    pt.x = p_comp(0);
+                    pt.y = p_comp(1);
+                    pt.z = p_comp(2);
+                  }
+                  last_lidar_end_time_ = pcl_end_time;
+                  angvel_last = v2_scan0_bg;
+                  acc_s_last.setZero();
+                }
             }
+            tmp_pre_integration_v2.reset();
+            last_imu_ = meas.imu.back();
         }
         return;
       }

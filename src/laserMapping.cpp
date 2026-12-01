@@ -49,6 +49,7 @@
 #include "preprocess.h"
 #include <ikd-Tree/ikd_Tree.h>
 #include <Dynamic_init/Dynamic_init.h>
+#include <Dynamic_init/Dynamic_init_v2.hpp>
 
 #include <math.h>
 
@@ -98,6 +99,10 @@ int distort_time = 0;
 int lidar_type, pcd_save_interval = -1, pcd_index = 0;
 bool lidar_pushed, flg_exit = false, flg_EKF_inited = true, flg_reset = true;
 bool imu_en = false;
+bool use_v2_init = true;
+bool v2_adaptive_handoff = true;
+string save_tum_path;
+ofstream fout_tum;
 bool LGO_MODE = true;
 bool LO_MODE = true;
 bool LIO_MODE = true;
@@ -1057,7 +1062,7 @@ void publish_map(const ros::Publisher &pubLaserCloudMap) {
 template<typename T>
 void set_posestamp(T &out)
 {
-    if (!imu_en) {
+    if (!imu_en && !p_imu->use_v2_init) {
         out.position.x = state.pos_end(0);
         out.position.y = state.pos_end(1);
         out.position.z = state.pos_end(2);
@@ -1334,9 +1339,17 @@ int main(int argc, char **argv)
     nh.getParam("/LGO_MODE", LGO_MODE);
     nh.getParam("/LO_MODE", LO_MODE);
     nh.getParam("/LIO_MODE", LIO_MODE);
+    nh.param<bool>("/Use_V2_Init", use_v2_init, true);
+    nh.param<bool>("/V2_Adaptive_Handoff", v2_adaptive_handoff, true);
+    nh.param<string>("/Save_TUM_Path", save_tum_path, string(""));
     p_imu->LGO_MODE = LGO_MODE;
     p_imu->LO_MODE = LO_MODE;
     p_imu->LIO_MODE = LIO_MODE;
+    p_imu->use_v2_init = use_v2_init && !LGO_MODE && !LIO_MODE;
+    if (!save_tum_path.empty()) {
+        fout_tum.open(save_tum_path, ios::out);
+        fout_tum << std::fixed << std::setprecision(9);
+    }
     if(LIO_MODE){
         dynamic_init->dynamic_init_fished = true;
         dynamic_init->Data_processing_fished = true;
@@ -1344,6 +1357,66 @@ int main(int argc, char **argv)
         imu_en = true;
         p_imu->imu_en = imu_en;
     }
+
+    enum class V2InitPhase { PASS0_LGO, REPLAY_PASS1, ADAPTIVE_EXTEND, DONE };
+    V2InitPhase v2_phase = (!LGO_MODE && !LIO_MODE && use_v2_init) ? V2InitPhase::PASS0_LGO : V2InitPhase::DONE;
+    dli_init_v2::InitConfigV2 v2_cfg;
+    v2_cfg.gravity_norm = G_m_s2;
+    v2_cfg.use_adaptive_window = v2_adaptive_handoff;
+    int v2_max_N = std::max(2, dynamic_init->data_accum_length);
+    int v2_first_N = v2_adaptive_handoff ? std::min(v2_cfg.min_window_frames, v2_max_N) : v2_max_N;
+    v2_cfg.min_window_frames = v2_first_N;
+    v2_cfg.max_window_frames = v2_max_N;
+    std::vector<dli_init_v2::PoseState> v2_states, v2_states_ref;
+    std::vector<dli_init_v2::ImuPreintegratorV2> v2_preints, v2_preints_ref;
+    dli_init_v2::InitResultV2 v2_res;
+    int v2_replay_idx = 0;
+    V3D v2_last_pos = Zero3d;
+    double v2_last_t = 0.0;
+    std::chrono::steady_clock::time_point v2_init_t0;
+    bool v2_timer_started = false;
+
+    auto clampSym3 = [](const M3D &m_in, double lo, double hi) -> M3D {
+        M3D m = 0.5 * (m_in + m_in.transpose());
+        Eigen::SelfAdjointEigenSolver<M3D> eig(m);
+        if (eig.info() != Eigen::Success) return M3D::Identity() * hi;
+        V3D d = eig.eigenvalues().cwiseMax(lo).cwiseMin(hi);
+        return eig.eigenvectors() * d.asDiagonal() * eig.eigenvectors().transpose();
+    };
+    auto clampSym2 = [](const Eigen::Matrix2d &m_in, double lo, double hi) -> Eigen::Matrix2d {
+        Eigen::Matrix2d m = 0.5 * (m_in + m_in.transpose());
+        Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> eig(m);
+        if (eig.info() != Eigen::Success) return Eigen::Matrix2d::Identity() * hi;
+        Eigen::Vector2d d = eig.eigenvalues().cwiseMax(lo).cwiseMin(hi);
+        return eig.eigenvectors() * d.asDiagonal() * eig.eigenvectors().transpose();
+    };
+    auto applyV2CovHandoff = [&](const dli_init_v2::InitResultV2 &r, bool init_from_k0) {
+        if (init_from_k0) {
+            state.cov.setZero();
+            state.cov.block<3, 3>(0, 0) = M3D::Identity() * 1e-4;
+            state.cov.block<3, 3>(3, 3) = M3D::Identity() * 1e-4;
+            state.cov.block<3, 3>(6, 6) = M3D::Identity() * 1e-5;
+            state.cov.block<3, 3>(9, 9) = M3D::Identity() * 1e-5;
+            state.cov.block<3, 3>(12, 12) = clampSym3(r.cov_v0, 1e-5, 0.04);
+            state.cov.block<3, 3>(15, 15) = M3D::Identity() * 1e-4;
+            state.cov.block<3, 3>(18, 18) = M3D::Identity() * 1e-4;
+            state.cov.block<3, 3>(21, 21) = M3D::Identity() * 1e-4;
+        } else {
+            state.cov.block<12, 12>(0, 12).setZero();
+            state.cov.block<12, 12>(12, 0).setZero();
+            state.cov.block<12, 12>(12, 12).setZero();
+            state.cov.block<3, 3>(6, 6) = M3D::Identity() * 1e-5;
+            state.cov.block<3, 3>(9, 9) = M3D::Identity() * 1e-5;
+            state.cov.block<3, 3>(12, 12) = M3D::Identity() * 0.01;
+            state.cov.block<3, 3>(15, 15) = M3D::Identity() * 1e-4;
+            state.cov.block<3, 3>(18, 18) = clampSym3(r.cov_ba, 1e-5, 0.04);
+            Eigen::Matrix<double, 3, 2> Bg = dli_init_v2::tangentBasis(r.g_world);
+            Eigen::Matrix2d cov_g_clamped =
+                clampSym2(r.cov_g_tangent, 1e-6, std::pow(2.0 * M_PI / 180.0, 2));
+            state.cov.block<3, 3>(21, 21) =
+                (G_m_s2 * G_m_s2) * (Bg * cov_g_clamped * Bg.transpose()) + M3D::Identity() * 1e-6;
+        }
+    };
 //------------------------------------------------------------------------------------------------------
     signal(SIGINT, SigHandle);
     ros::Rate rate(5000);
@@ -1358,7 +1431,39 @@ int main(int argc, char **argv)
     {
         if (flg_exit) break;
         ros::spinOnce();
-        if(!LGO_MODE){
+        if (!LGO_MODE && !LIO_MODE && use_v2_init && v2_phase != V2InitPhase::DONE) {
+            if (v2_phase == V2InitPhase::PASS0_LGO) {
+                if (sync_packages(Measures)) {
+                    if (flg_reset) {
+                        ROS_WARN("reset when rosbag play back.");
+                        p_imu->Reset();
+                        dynamic_init->Initialized_data.clear();
+                        v2_states.clear();
+                        v2_preints.clear();
+                        v2_last_pos.setZero();
+                        flg_reset = false;
+                        continue;
+                    }
+                    if (!v2_timer_started) {
+                        v2_init_t0 = std::chrono::steady_clock::now();
+                        v2_timer_started = true;
+                    }
+                    dynamic_init->Initialized_data.push_back(Measures);
+                    measures_num = static_cast<int>(dynamic_init->Initialized_data.size()) - 1;
+                    data_alignment = 1;
+                }
+            } else if (v2_phase == V2InitPhase::REPLAY_PASS1) {
+                measures_num = v2_replay_idx++;
+                Measures = dynamic_init->Initialized_data[measures_num];
+                data_alignment = 1;
+            } else {
+                // ADAPTIVE_EXTEND: live streaming LIO scans while monitoring observability
+                data_alignment = sync_packages(Measures);
+                if (data_alignment) {
+                    measures_num = static_cast<int>(v2_states_ref.size());
+                }
+            }
+        } else if(!LGO_MODE){
             if(!dynamic_init->Data_processing_fished){
                 if(sync_packages(Measures)){
                     if (flg_reset)
@@ -1427,7 +1532,8 @@ int main(int argc, char **argv)
             std::chrono::steady_clock::time_point t_downfilter_begin = std::chrono::steady_clock::now();
             /*** Segment the map in lidar FOV ***/
             lasermap_fov_segment();
-            if(imu_en){
+            const bool use_lio_esikf = imu_en || p_imu->use_v2_init;
+            if(use_lio_esikf){
                 downSizeFilterSurf.setInputCloud(feats_undistort);
                 downSizeFilterSurf.filter(*feats_down_body);
                 feats_points_size = feats_down_body->points.size();
@@ -1453,7 +1559,7 @@ int main(int argc, char **argv)
                     for (int i = 0; i < feats_points_full_size; i++)
                     {
                         // 第一帧不去畸变
-                        if(imu_en){
+                        if(use_lio_esikf){
                             pointBodyToWorld(&(feats_undistort->points[i]), &(feats_down_world->points[i]));
                         }else{
                             feats_down_world->points[i] = point3DtoPCLPoint(feats_points_full[i], RAW);
@@ -1461,7 +1567,25 @@ int main(int argc, char **argv)
                     }
                     ikdtree.Build(feats_down_world->points);
                 }
-                if(!imu_en){
+                if (!LGO_MODE && !LIO_MODE && use_v2_init && v2_phase != V2InitPhase::DONE) {
+                    if (v2_phase == V2InitPhase::PASS0_LGO) {
+                        dli_init_v2::PoseState ps0;
+                        ps0.time = lidar_end_time;
+                        ps0.R_I = state.rot_end;
+                        ps0.p_I = state.pos_end;
+                        ps0.cov_p = M3D::Identity() * 2.5e-3;
+                        v2_states.push_back(ps0);
+                        v2_last_pos = state.pos_end;
+                        v2_last_t = lidar_end_time;
+                    } else if (v2_phase == V2InitPhase::REPLAY_PASS1) {
+                        dli_init_v2::PoseState ps0;
+                        ps0.time = lidar_end_time;
+                        ps0.R_I = state.rot_end;
+                        ps0.p_I = state.pos_end;
+                        ps0.cov_p = M3D::Identity() * 1e-4;
+                        v2_states_ref.push_back(ps0);
+                    }
+                } else if(!imu_en){
                     if(!Iteration_begin){
                         dynamic_init->Data_processing_lo(state.rot_end, state.pos_end, Measures.lidar_end_time, p_imu->tmp_pre_integration);
                     }else{
@@ -1528,7 +1652,7 @@ int main(int argc, char **argv)
                 {
                     PointType point_body;
                     PointType point_world;
-                    if(imu_en){
+                    if(use_lio_esikf){
                         point_body = feats_down_body->points[i];
                         point_world = feats_down_world->points[i];
                         /// transform to world frame
@@ -1591,7 +1715,7 @@ int main(int argc, char **argv)
                 {
                     if (point_selected_surf[i])
                     {
-                        if(imu_en){
+                        if(use_lio_esikf){
                             laserCloudOri->points[effect_feat_num] = feats_down_body->points[i];
                         }else{
                             laserCloudOri->points[effect_feat_num] = point3DtoPCLPoint(feats_points[i], UNDISTORT);
@@ -1727,7 +1851,7 @@ int main(int argc, char **argv)
                         total_distance += (state.pos_end - position_last).norm();
                         position_last = state.pos_end;
 
-                        if (!imu_en) {
+                        if (!use_lio_esikf) {
                             // M3D rot_cur_lidar = state.rot_end * state.offset_R_L_I;
                             // V3D euler_cur_lidar = RotMtoEuler(rot_cur_lidar);
                             // geoQuat = tf::createQuaternionMsgFromRollPitchYaw
@@ -1751,16 +1875,23 @@ int main(int argc, char **argv)
             }
 
             std::chrono::steady_clock::time_point icp_end = std::chrono::steady_clock::now();
-            if(!imu_en){
+            if(!use_lio_esikf){
                 *feats_down_body = point3DtoPCL(feats_points, UNDISTORT);
                 last_state = state;
             }
             /******* Publish odometry *******/
             publish_odometry(pubOdomAftMapped);
+            if (fout_tum.is_open() && dynamic_init->dynamic_init_fished) {
+                Eigen::Quaterniond q_tum(state.rot_end);
+                fout_tum << lidar_end_time << " "
+                         << state.pos_end(0) << " " << state.pos_end(1) << " " << state.pos_end(2) << " "
+                         << q_tum.x() << " " << q_tum.y() << " " << q_tum.z() << " " << q_tum.w() << "\n";
+                fout_tum.flush();
+            }
             std::chrono::steady_clock::time_point map_increment_begin = std::chrono::steady_clock::now();
 
             /*** add the feature points to map kdtree ***/
-            if(imu_en){
+            if(use_lio_esikf){
                 map_incremental_imu();
             }else{
                 map_incremental();
@@ -1803,6 +1934,128 @@ int main(int argc, char **argv)
             <<state.vel_end.transpose() << " " 
             << state.bias_g.transpose() << " " 
             << state.gravity.transpose() << " " << endl;        
+            if (!LGO_MODE && !LIO_MODE && use_v2_init && v2_phase != V2InitPhase::DONE) {
+                if (v2_phase == V2InitPhase::PASS0_LGO) {
+                    double dt_f = std::max(1e-3, lidar_end_time - v2_last_t);
+                    state.vel_end = (state.pos_end - v2_last_pos) / dt_f;
+                    v2_last_pos = state.pos_end;
+                    v2_last_t = lidar_end_time;
+
+                    dli_init_v2::PoseState ps;
+                    ps.time = lidar_end_time;
+                    ps.R_I = state.rot_end;
+                    ps.p_I = state.pos_end;
+                    ps.cov_p = state.cov.block<3, 3>(3, 3) * 20.0 + M3D::Identity() * 4e-4;
+                    v2_states.push_back(ps);
+                    if (v2_states.size() >= 2 && p_imu->tmp_pre_integration_v2) {
+                        v2_preints.push_back(*p_imu->tmp_pre_integration_v2);
+                    }
+
+                    if (static_cast<int>(v2_states.size()) >= v2_first_N) {
+                        dli_init_v2::DynamicInitializerV2::solveGyroBias(
+                            v2_states, v2_preints, v2_cfg.sigma_bg_prior);
+                        v2_res = dli_init_v2::DynamicInitializerV2::solveQCQPAndMAP(
+                            v2_states, v2_preints, v2_cfg);
+                        if (v2_res.success) {
+                            Iteration_begin = true;
+                            printf("[D-LI-Init V2] Pass-0 solved (%d frames): g=(%.3f,%.3f,%.3f), v0=(%.3f,%.3f,%.3f), ba=(%.3f,%.3f,%.3f); starting Pass-1 replay\n",
+                                   v2_res.frames_used,
+                                   v2_res.g_world(0), v2_res.g_world(1), v2_res.g_world(2),
+                                   v2_res.v0_world(0), v2_res.v0_world(1), v2_res.v0_world(2),
+                                   v2_res.ba(0), v2_res.ba(1), v2_res.ba(2));
+                            fflush(stdout);
+                            state.bias_a = v2_res.ba;
+                            state.bias_g = v2_res.bg;
+                            state.gravity = v2_res.g_world;
+                            state.vel_end = v2_res.v0_world;
+                            state.offset_R_L_I = Lidar_R_wrt_IMU;
+                            state.offset_T_L_I = Lidar_T_wrt_IMU;
+                            state.pos_end = Zero3d;
+                            state.rot_end = Eye3d;
+                            applyV2CovHandoff(v2_res, true);
+
+                            p_imu->v2_has_scan0_state = true;
+                            p_imu->v2_scan0_v0 = v2_res.v0_world;
+                            p_imu->v2_scan0_g = v2_res.g_world;
+                            p_imu->v2_scan0_ba = v2_res.ba;
+                            p_imu->v2_scan0_bg = v2_res.bg;
+
+                            p_imu->Dynamic_init_done = true;
+                            imu_en = true;
+                            p_imu->imu_en = true;
+                            p_imu->Reset();
+                            p_imu->set_gyr_cov(V3D(0.1, 0.1, 0.1));
+                            p_imu->set_acc_cov(V3D(0.1, 0.1, 0.1));
+                            p_imu->set_gyr_bias_cov(V3D(0.0001, 0.0001, 0.0001));
+                            p_imu->set_acc_bias_cov(V3D(0.0001, 0.0001, 0.0001));
+                            p_imu->imu_need_init_ = true;
+
+                            ikdtree.Reset();
+                            Localmap_Initialized = false;
+                            feats_undistort->clear();
+                            v2_states_ref.clear();
+                            v2_preints_ref.clear();
+                            v2_replay_idx = 0;
+                            v2_phase = V2InitPhase::REPLAY_PASS1;
+                            continue;
+                        } else {
+                            // Fallback if Pass-0 failed unexpectedly: finish clean LIO handoff at max_N
+                            ROS_WARN("[D-LI-Init V2] Pass-0 failed (%zu states, %zu preints); falling back to DONE.",
+                                     v2_states.size(), v2_preints.size());
+                            dynamic_init->Data_processing_fished = true;
+                            dynamic_init->dynamic_init_fished = true;
+                            v2_phase = V2InitPhase::DONE;
+                        }
+                    }
+                } else {
+                    // REPLAY_PASS1 or ADAPTIVE_EXTEND
+                    dli_init_v2::PoseState ps;
+                    ps.time = lidar_end_time;
+                    ps.R_I = state.rot_end;
+                    ps.p_I = state.pos_end;
+                    ps.cov_p = state.cov.block<3, 3>(3, 3) * 20.0 + M3D::Identity() * 2.5e-5;
+                    v2_states_ref.push_back(ps);
+                    if (v2_states_ref.size() >= 2 && p_imu->tmp_pre_integration_v2) {
+                        v2_preints_ref.push_back(*p_imu->tmp_pre_integration_v2);
+                    }
+
+                    int cur_N = static_cast<int>(v2_states_ref.size());
+                    bool at_replay_end = (v2_phase == V2InitPhase::REPLAY_PASS1 && v2_replay_idx >= v2_first_N);
+                    bool at_ext_ckpt = (v2_phase == V2InitPhase::ADAPTIVE_EXTEND) &&
+                                       ((cur_N >= 15 && ((cur_N - 10) % 5 == 0)) || cur_N >= v2_max_N);
+                    if (at_replay_end || at_ext_ckpt) {
+                        dli_init_v2::DynamicInitializerV2::solveGyroBias(
+                            v2_states_ref, v2_preints_ref, v2_cfg.sigma_bg_prior);
+                        dli_init_v2::InitResultV2 res_ref = dli_init_v2::DynamicInitializerV2::solveQCQPAndMAP(
+                            v2_states_ref, v2_preints_ref, v2_cfg);
+                        bool obs_ok = dli_init_v2::DynamicInitializerV2::isObservabilitySatisfied(res_ref, v2_cfg);
+                        if (!v2_adaptive_handoff || obs_ok || cur_N >= v2_max_N) {
+                            if (res_ref.success) {
+                                state.gravity = res_ref.g_world;
+                                state.bias_g = res_ref.bg;
+                                state.bias_a = res_ref.ba;
+                                state.vel_end = res_ref.velocities_world.back();
+                                applyV2CovHandoff(res_ref, false);
+                            }
+                            double ms = std::chrono::duration<double, std::milli>(
+                                            std::chrono::steady_clock::now() - v2_init_t0).count();
+                            printf("[D-LI-Init V2] Handoff DONE at N=%d (sig_gc=%.2f deg, sig_v=%.3f m/s, solve=%.1f ms): g=(%.3f,%.3f,%.3f), ba=(%.3f,%.3f,%.3f)\n",
+                                   cur_N, res_ref.sigma_grav_cond_deg, res_ref.sigma_v0, ms,
+                                   state.gravity(0), state.gravity(1), state.gravity(2),
+                                   state.bias_a(0), state.bias_a(1), state.bias_a(2));
+                            fflush(stdout);
+                            dynamic_init->Data_processing_fished = true;
+                            dynamic_init->dynamic_init_fished = true;
+                            v2_phase = V2InitPhase::DONE;
+                        } else if (at_replay_end) {
+                            v2_phase = V2InitPhase::ADAPTIVE_EXTEND;
+                            printf("[D-LI-Init V2] Checkpoint N=%d not yet observable (sig_gc=%.2f deg, sig_v=%.3f m/s), extending live...\n",
+                                   cur_N, res_ref.sigma_grav_cond_deg, res_ref.sigma_v0);
+                            fflush(stdout);
+                        }
+                    }
+                }
+            } else {
             if(!dynamic_init->dynamic_init_fished){
                 if(!Iteration_begin){
                     dynamic_init->Data_processing_lo(state.rot_end, state.pos_end, Measures.lidar_end_time, p_imu->tmp_pre_integration);
@@ -1906,6 +2159,7 @@ int main(int argc, char **argv)
                     feats_undistort->clear();
                     // return 0;
                 }
+            }
             }
         }
         status = ros::ok();

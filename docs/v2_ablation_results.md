@@ -3,7 +3,7 @@
 This document summarizes the **Dynamic Initialization V2** algorithm implemented on branch `feat/dynamic-init-v2` (while keeping `main` cleanly at the published IEEE/ASME T-MECH 2025 bug-fixed release `460d39c`) and reports the complete **64-clip, 4-protocol (896 total runs)** evaluation across **6 public/real-world datasets, 6 distinct LiDARs, and 4 robotic platforms**.
 
 > [!NOTE]
-> Quantitative benchmark results below are measured by the standalone C++17 offline evaluator ([tools/eval_dynamic_init.cpp](../tools/eval_dynamic_init.cpp)), which pairs the zero-dependency header-only [include/Dynamic_init/Dynamic_init_v2.hpp](../include/Dynamic_init/Dynamic_init_v2.hpp) with a 3D voxel-hash 6-DoF point-to-plane ESIKF front-end, rather than live ROS 1 `laserMapping` bag playback. `Dynamic_init_v2.hpp` and its unit tests ([tests/test_dynamic_init_v2_math.cpp](../tests/test_dynamic_init_v2_math.cpp)) compile cleanly under C++14/17 across macOS, ROS 1 Noetic (`d-li-init:noetic`), and Ubuntu 24.04 x86\_64. Publication-ready IEEEtran LaTeX tables are generated directly into [docs/paper_tables.tex](paper_tables.tex).
+> Section 3 reports open-loop initialization accuracy measured by the standalone C++17 offline evaluator ([tools/eval_dynamic_init.cpp](../tools/eval_dynamic_init.cpp)) across 64 clips, while Section 5 reports end-to-end live ROS 1 closed-loop full-sequence trajectory ATE (`d-li-init:noetic`) running the integrated `lidar_imu_init` node ([src/laserMapping.cpp](../src/laserMapping.cpp), [src/IMU_Processing.hpp](../src/IMU_Processing.hpp)). `Dynamic_init_v2.hpp` and its unit tests ([tests/test_dynamic_init_v2_math.cpp](../tests/test_dynamic_init_v2_math.cpp)) compile cleanly under C++14/17 across macOS, ROS 1 Noetic (`d-li-init:noetic`), and Ubuntu 24.04 x86\_64. Publication-ready IEEEtran LaTeX tables are generated directly into [docs/paper_tables.tex](paper_tables.tex).
 
 ---
 
@@ -159,6 +159,21 @@ Per-dataset breakdown in Protocol C highlights extreme sensitivity of unregulari
 | `20` (~1.9 s) | `v1_baseline` | 1.350 | 0.993 | 2.350 | 7.784 | 84.4% | 0.190 | 0.143 | 226.7 |
 | `20` (~1.9 s) | **`v2_full`** | **0.783** | **0.612** | **1.331** | **3.313** | **93.8%** | **0.114** | **0.071** | 210.1 |
 
+### Outer-Refinement Convergence Ablation (`v2_full`, `n = 64`, `Passes = 0, 1, 2, 3`)
+
+| Window | `Passes` | `g_mean` (°) | `g_med` (°) | `g_p90` (°) | `g_max` (°) | `<2°` (%) | `v0_err` (m/s) | `spd_err` (m/s) | `ba_err` (m/s²) | Time (ms) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`N=10` (~1.0 s)** | `0` (Pass 0 only) | 7.802 | 6.066 | 15.085 | 37.270 | 10.9% | 0.468 | 0.244 | 0.023 | 65.1 |
+| | **`1` (Default)** | **1.282** | 0.980 | 2.790 | **9.059** | **85.9%** | **0.149** | **0.097** | 0.048 | **97.4** |
+| | `2` | 1.338 | **0.878** | 2.566 | 12.453 | 84.4% | 0.154 | 0.105 | 0.048 | 110.8 |
+| | `3` | 1.346 | 0.879 | **2.494** | 14.661 | 84.4% | 0.157 | 0.109 | 0.049 | 145.5 |
+| **`N=20` (~2.0 s)** | `0` (Pass 0 only) | 2.778 | 1.978 | 5.840 | 15.845 | 51.6% | 0.326 | 0.164 | 0.045 | 148.2 |
+| | **`1` (Default)** | **0.783** | 0.612 | 1.344 | **3.313** | 93.8% | 0.114 | 0.071 | 0.064 | **214.0** |
+| | `2` | 0.791 | **0.604** | 1.296 | 4.003 | **95.3%** | **0.111** | **0.067** | 0.062 | 276.3 |
+| | `3` | 0.792 | 0.610 | **1.264** | 4.290 | **95.3%** | 0.112 | 0.068 | 0.062 | 309.4 |
+
+A single outer refinement pass (`Passes = 1`: Pass-0 LGO -> Scan-0 self-undistortion + 2nd-order ballistic deskewing Pass 1) achieves an 83.6% (`N=10`) and 71.8% (`N=20`) error drop while keeping worst-case `g_max` bounded; extra passes (`2–3`) increase runtime by 30%–50% with negligible median change and slight worst-case drift on degenerate segments.
+
 ---
 
 ## 4. Key Takeaways
@@ -167,3 +182,31 @@ Per-dataset breakdown in Protocol C highlights extreme sensitivity of unregulari
 2. **Real-world bias & outlier robustness (`NewerCollege21` & `Odin1`)**: NewerCollege21's Alphasense BMI085 exhibits a genuine uncalibrated bias around `~0.28–0.30 m/s²`. Joint MAP $b_a$ estimation + 2nd-order deskewing cuts gravity error **3×** (`1.696° -> 0.566°`, `100% <2°`) and `v0_err` **3.5×** (`0.315 -> 0.089 m/s`). On Odin1, MAD-adaptive Cauchy IRLS + anisotropic covariance cuts worst-case `g_max` from `7.784°` (V1) and `6.629°` (unweighted Imp.1) down to `3.313°`.
 3. **MAP $b_a$ prior + covariance handoff cleanly separates initialization from downstream SLAM**: Protocol C proves leaving $b_a$ unregularized (`v2_unreg_ba`) causes catastrophic collapse (`26.551°` mean, `172.9°` max) due to $g$–$b_a$ gauge collinearity on planar/low-excitation segments (`Boreas-RT` `16.97°`, `NTU-VIRAL` `84.49°`). With MAP regularization, observable vertical $b_{a,\parallel}$ is absorbed immediately to clean up $v_0$, while unexcited horizontal $b_{a,\perp}$ stays bounded at 0 with large posterior variance `cov_ba` ready for downstream FAST-LIO2 refinement.
 4. **Occam-simplified Fast-Handoff (`N = 15.2` mean, `95.3% <2°`, `174.4 ms`)**: Gating only on conditional $\sigma_{g|b_a} \le 1.25^\circ$ and $\sigma_{v_0} \le 0.25\,\mathrm{m/s}$ hands off dense 128-beam platforms (`Boreas-RT`, `NewerCollege21`) at **`N = 10` (1.0 s)** with `100% <2°`, while automatically extending sparse UAV (`NTU-VIRAL`: `15.7` frames, `100% <2°`) and degenerate corridors (`Odin1`: `16.7` frames) only when needed — cutting average initialization latency by **24%** vs fixed `N=20` while raising `<2°` reliability to **95.3%**.
+
+---
+
+## 5. Live ROS 1 Closed-Loop Full-Sequence Evaluation
+
+To verify downstream closed-loop SLAM accuracy inside the full ROS 1 FAST-LIO2 ESIKF pipeline (`d-li-init:noetic`), we evaluate dynamic mid-motion segments across three distinct sensor suites (`NewerCollege21` Ouster OS0-128 + BMI085 with `R_IL = diag(1,-1,-1)`, `HILTI 2022` Hesai PandarXT-32 + Alphasense with `R_IL = [[0,-1,0],[-1,0,0],[0,0,-1]]`, and `NTU-VIRAL` Ouster OS1-16 + VN-100 UAV flight).
+
+### ROS 1 V2 Parameters & Runtime Architecture
+- `/Use_V2_Init` (`bool`, default `true`): Enables 3-stage V2 initialization inside [src/IMU_Processing.hpp](../src/IMU_Processing.hpp) and [src/laserMapping.cpp](../src/laserMapping.cpp), running Pass 0 cleanly in IMU world frame `I_0` (`use_lio_esikf`) with `KD_TREE::Reset()` ([include/ikd-Tree/ikd_Tree.cpp](../include/ikd-Tree/ikd_Tree.cpp)) for thread-safe Pass-0 to Pass-1 map reset, Scan-0 dynamic self-undistortion, and eigenvalue-clamped SPD posterior covariance handoff.
+- `/V2_Adaptive_Handoff` (`bool`, default `true`): Enables 3-stage Fast-Handoff checkpoints at $N \in \{10, 15, 20\}$.
+- `/Save_TUM_Path` (`string`, default `""`): Exports post-handoff trajectory poses in TUM format (`t x y z qx qy qz qw`) for evaluation via [tools/eval_trajectory_ape.py](../tools/eval_trajectory_ape.py) (`SE(3)` Umeyama rigid alignment).
+- For `NTU-VIRAL eee_03`, `/os1_cloud_node1/points` stamps `header.stamp` at scan end rather than scan start (`oust_handler` convention); headers were shifted by `-max(pt.t)` so scan bounds match IMU measurements cleanly across all three compared modes (`--lever_arm -0.293656 -0.012288 -0.273095` applied for Leica prism offset).
+
+### Full-Sequence Closed-Loop Position APE (`m`)
+
+| Sequence (Start) | Mode | Handoff `N` | Matched (`dur` / `len_gt`) | APE RMSE (m) | Median (m) | Max (m) | Status / Notes |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **NewerCollege21 `1-math-hard`** | `FAST-LIO2 Static` | 10 (static) | 480 (47.9 s / 66.3 m) | 0.395 | 0.179 | 2.691 | Large initial transient (`Acc norm=8.83`) |
+| (`t0+2s`, ~18° tilt, 1.7 m/s) | `D-LI-Init V1` | Diverged | 19 (1.8 s / 2.4 m) | 1.332 | 1.293 | 2.100 | **Diverged + segfault** (`!imu_en` / non-id `R_IL`) |
+| | **`D-LI-Init V2 (Ours)`** | **15** (1.5 s) | 473 (47.2 s / 65.1 m) | **0.040** | **0.038** | **0.090** | `sig_gc=0.84°`, `sig_v=0.120 m/s` |
+| **HILTI 2022 `exp14_basement_2`** | `FAST-LIO2 Static` | 10 (static) | 626 (67.5 s / 37.3 m) | 2680.157 | 2343.411 | 6136.610 | **Diverged** (`Acc norm=11.30`, `len=9753.8 m`) |
+| (`t0+6s`, 1.16 m/s, `R_IL != I`) | `D-LI-Init V1` | Diverged | 606 (65.5 s / 35.5 m) | 6150.136 | 5541.015 | 12826.649 | **Diverged** (`len=19991.0 m`, `!imu_en` bug) |
+| | **`D-LI-Init V2 (Ours)`** | **15** (1.5 s) | 612 (66.1 s / 36.1 m) | **0.094** | **0.063** | **0.367** | `sig_gc=1.15°`, `sig_v=0.159 m/s` |
+| **NTU-VIRAL `eee_03`** | `FAST-LIO2 Static` | 10 (static) | 797 (79.6 s / 68.8 m) | 0.850 | 0.656 | 2.589 | Mis-scaled gravity (`Acc norm=9.16`) |
+| (`t0+35s..115s`, 1.45 m/s UAV) | `D-LI-Init V1` | Diverged | 666 (66.5 s / 57.0 m) | 53.522 | 37.130 | 129.507 | **Diverged** (`len=793.7 m`, exited early) |
+| | **`D-LI-Init V2 (Ours)`** | **15** (1.5 s) | 785 (78.4 s / 67.5 m) | **0.134** | **0.116** | **0.268** | `sig_gc=1.07°`, `sig_v=0.167 m/s` |
+
+Across all three mid-motion sequences, **D-LI-Init V2 (Ours)** consistently hands off in **`1.5 s` (`N = 15`)** and achieves **4.0 cm – 13.4 cm** closed-loop RMSE, whereas **D-LI-Init V1** diverges on all three (non-identity `R_IL` Pass-0 frame mismatch on NC21/HILTI22 and noisy sparse UAV motion on NTU-VIRAL) and **FAST-LIO2 Static** either diverges completely (`HILTI22: 2680 m`) or suffers **6.3×–9.9× higher APE RMSE** (`0.850 m` on `NTU-VIRAL`, `0.395 m` on `NC21`).

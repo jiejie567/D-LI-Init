@@ -170,6 +170,7 @@ public:
     void InitializeKDTree(float delete_param = 0.5, float balance_param = 0.7, float box_length = 0.2); 
     int size();
     int validnum();
+    void Reset();
     void delete_tree_nodes(KD_TREE_NODE ** root);
     void root_alpha(float &alpha_bal, float &alpha_del);
     void Build(PointVector point_cloud);

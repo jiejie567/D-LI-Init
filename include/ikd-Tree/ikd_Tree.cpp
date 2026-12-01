@@ -1254,6 +1254,47 @@ void KD_TREE::flatten(KD_TREE_NODE * root, PointVector &Storage, delete_point_st
     return;
 }
 
+void KD_TREE::Reset(){
+    pthread_mutex_lock(&rebuild_ptr_mutex_lock);
+    pthread_mutex_lock(&working_flag_mutex);
+    pthread_mutex_lock(&search_flag_mutex);
+    while (search_mutex_counter != 0){
+        pthread_mutex_unlock(&search_flag_mutex);
+        usleep(1);
+        pthread_mutex_lock(&search_flag_mutex);
+    }
+    search_mutex_counter = -1;
+    pthread_mutex_unlock(&search_flag_mutex);
+
+    pthread_mutex_lock(&rebuild_logger_mutex_lock);
+    Rebuild_Ptr = nullptr;
+    rebuild_flag = false;
+    Rebuild_Logger.clear();
+    pthread_mutex_unlock(&rebuild_logger_mutex_lock);
+
+    bool prev_disabled = Delete_Storage_Disabled;
+    Delete_Storage_Disabled = true;
+    delete_tree_nodes(&Root_Node);
+    if (STATIC_ROOT_NODE != nullptr){
+        STATIC_ROOT_NODE->left_son_ptr = nullptr;
+        STATIC_ROOT_NODE->right_son_ptr = nullptr;
+        pthread_mutex_destroy(&STATIC_ROOT_NODE->push_down_mutex_lock);
+        delete STATIC_ROOT_NODE;
+        STATIC_ROOT_NODE = nullptr;
+    }
+    PointVector().swap(PCL_Storage);
+    PointVector().swap(Rebuild_PCL_Storage);
+    PointVector().swap(Points_deleted);
+    PointVector().swap(Multithread_Points_deleted);
+    Delete_Storage_Disabled = prev_disabled;
+
+    pthread_mutex_lock(&search_flag_mutex);
+    search_mutex_counter = 0;
+    pthread_mutex_unlock(&search_flag_mutex);
+    pthread_mutex_unlock(&working_flag_mutex);
+    pthread_mutex_unlock(&rebuild_ptr_mutex_lock);
+}
+
 void KD_TREE::delete_tree_nodes(KD_TREE_NODE ** root){ 
     if (*root == nullptr) return;
     Push_Down(*root);    
