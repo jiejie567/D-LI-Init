@@ -154,19 +154,41 @@ void testMAPAccelerometerBiasAndDegeneracy() {
                         r_v1.g_world.normalized().dot(d3d.true_g_world.normalized())))) * 180.0 / M_PI;
     assert(g_err_3d < g_err_v1 * 0.3);
 
-    // 2) Planar degenerate motion: MAP prior keeps ba bounded and avoids divergence
+    // 2) Planar degenerate motion with realistic LiDAR position noise:
+    //    MAP prior keeps ba bounded while unregularized drifts along z/degenerate subspace
     SynthData d2d = makeSynthData(15, true, Vector3d(0.0, 0.0, 0.15));
-    DynamicInitializerV2::solveGyroBias(d2d.states, d2d.preints, cfg.sigma_bg_prior);
-    InitResultV2 r2d = DynamicInitializerV2::solveQCQPAndMAP(d2d.states, d2d.preints, cfg);
+    std::mt19937 rng_noise(123);
+    std::normal_distribution<double> pos_noise(0.0, 0.015);
+    SynthData d2d_noisy = d2d;
+    for (size_t k = 1; k < d2d_noisy.states.size(); ++k) {
+        d2d_noisy.states[k].p_I += Vector3d(pos_noise(rng_noise), pos_noise(rng_noise), pos_noise(rng_noise));
+        d2d_noisy.states[k].cov_p = Matrix3d::Identity() * (0.015 * 0.015);
+    }
+    DynamicInitializerV2::solveGyroBias(d2d_noisy.states, d2d_noisy.preints, cfg.sigma_bg_prior);
+    InitResultV2 r2d = DynamicInitializerV2::solveQCQPAndMAP(d2d_noisy.states, d2d_noisy.preints, cfg);
     assert(r2d.success);
     assert(r2d.ba.norm() < 0.25);
     double g_err_2d = std::acos(std::min(1.0, std::max(-1.0,
                         r2d.g_world.normalized().dot(d2d.true_g_world.normalized())))) * 180.0 / M_PI;
     assert(g_err_2d < 1.5);
 
+    // Unregularized ba (enable_ba_prior = false) under noisy planar motion
+    InitConfigV2 cfg_unreg = cfg;
+    cfg_unreg.enable_ba_prior = false;
+    InitResultV2 r2d_unreg = DynamicInitializerV2::solveQCQPAndMAP(d2d_noisy.states, d2d_noisy.preints, cfg_unreg);
+    assert(r2d_unreg.success);
+    assert(r2d.ba.norm() < r2d_unreg.ba.norm());
+
+    // Observability diagnostics: conditional <= marginal, and 3D < planar marginal sigma_grav
+    assert(r3d.sigma_grav_cond_deg <= r3d.sigma_grav_deg + 1e-6);
+    assert(r2d.sigma_grav_cond_deg <= r2d.sigma_grav_deg + 1e-6);
+    assert(r3d.sigma_grav_deg < r2d.sigma_grav_deg);
+
     std::cout << "[PASS] MAP ba recovery (3D ba_err=" << ba_err_3d
               << " m/s^2, g_err=" << g_err_3d << " deg vs V1 " << g_err_v1
-              << " deg) & planar degeneracy bound\n";
+              << " deg) & planar degeneracy bound (MAP ||ba||=" << r2d.ba.norm()
+              << " vs unreg=" << r2d_unreg.ba.norm()
+              << ", sig_g 3D=" << r3d.sigma_grav_deg << " < 2D=" << r2d.sigma_grav_deg << " deg)\n";
 }
 
 void testCauchyIRLSAndAnisotropicCov() {
@@ -205,8 +227,22 @@ void testCauchyIRLSAndAnisotropicCov() {
                          r_aniso.g_world.normalized().dot(d.true_g_world.normalized())))) * 180.0 / M_PI;
     assert(err_aniso < err_no_cov * 0.35);
 
+    // MAD-adaptive Cauchy test under globally 3x underestimated sensor noise
+    SynthData d_inflated = d;
+    std::mt19937 rng_inf(77);
+    std::normal_distribution<double> inf_n(0.0, 0.02);
+    for (size_t k = 1; k < d_inflated.states.size(); ++k) {
+        d_inflated.states[k].p_I += Vector3d(inf_n(rng_inf), inf_n(rng_inf), inf_n(rng_inf));
+        d_inflated.states[k].cov_p = Matrix3d::Identity() * 1e-6;  // underestimated covariance
+    }
+    InitResultV2 r_mad = DynamicInitializerV2::solveQCQPAndMAP(d_inflated.states, d_inflated.preints, cfg);
+    double err_mad = std::acos(std::min(1.0, std::max(-1.0,
+                        r_mad.g_world.normalized().dot(d.true_g_world.normalized())))) * 180.0 / M_PI;
+    assert(r_mad.success && err_mad < 1.5 && r_mad.ba.norm() < 0.40);
+
     std::cout << "[PASS] Cauchy IRLS (outlier g_err: " << err_irls << " vs " << err_no_irls
-              << " deg) & Anisotropic Cov (corridor g_err: " << err_aniso << " vs " << err_no_cov << " deg)\n";
+              << " deg), Anisotropic Cov (corridor g_err: " << err_aniso << " vs " << err_no_cov
+              << " deg) & MAD-scaled noisy test (g_err=" << err_mad << " deg)\n";
 }
 
 void testIntraScanTrajectoryAndFirstFrameUndistort() {

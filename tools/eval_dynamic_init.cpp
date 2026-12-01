@@ -46,6 +46,7 @@ struct ClipData {
     Vector3d gt_v0_in_I0 = Vector3d::Zero();
     double gt_speed_0 = 0.0;
     bool has_gt_v0 = false;
+    bool has_gt_speed = true;
     std::vector<ImuSample> imu;
     std::vector<RawScan> scans;
 };
@@ -69,6 +70,7 @@ bool loadClip(const std::string &dir, ClipData &clip) {
         else if (k == "gravity_norm") iss >> clip.gravity_norm;
         else if (k == "gt_speed_0") iss >> clip.gt_speed_0;
         else if (k == "has_gt_v0") { int h = 0; iss >> h; clip.has_gt_v0 = (h != 0); }
+        else if (k == "has_gt_speed") { int h = 1; iss >> h; clip.has_gt_speed = (h != 0); }
         else if (k == "R_IL") {
             for (int r = 0; r < 3; ++r)
                 for (int c = 0; c < 3; ++c)
@@ -438,12 +440,14 @@ struct EvalMetrics {
     double bg_err = 999.0;
     double ba_err = 999.0;
     double sig_g = 180.0;
+    double sig_gc = 180.0;
     double sig_v = 100.0;
     double elapsed_ms = 0.0;
 };
 
 EvalMetrics runModeOnClip(const ClipData &clip_in, const std::string &mode_name,
-                          int max_frames, const Vector3d &ba_inject) {
+                          int max_frames, const Vector3d &ba_inject,
+                          bool adaptive, int num_passes) {
     EvalMetrics m;
     m.mode = mode_name;
 
@@ -477,11 +481,17 @@ EvalMetrics runModeOnClip(const ClipData &clip_in, const std::string &mode_name,
         cfg.use_qcqp_map_ba = true;
         cfg.use_anisotropic_cov_irls = false;
         cfg.use_adaptive_window = false;
+    } else if (mode_name == "v2_unreg_ba") {
+        cfg.use_imu_analytical_undistort = true;
+        cfg.use_qcqp_map_ba = true;
+        cfg.use_anisotropic_cov_irls = true;
+        cfg.enable_ba_prior = false;
+        cfg.use_adaptive_window = false;
     } else if (mode_name == "v2_full") {
         cfg.use_imu_analytical_undistort = true;
         cfg.use_qcqp_map_ba = true;
         cfg.use_anisotropic_cov_irls = true;
-        cfg.use_adaptive_window = true;
+        cfg.use_adaptive_window = adaptive;
     }
 
     auto t_start = std::chrono::steady_clock::now();
@@ -495,7 +505,9 @@ EvalMetrics runModeOnClip(const ClipData &clip_in, const std::string &mode_name,
     // Pass 0: build LGO trajectory frame-by-frame
     VoxelMap vmap(clip.voxel_size);
     std::vector<PoseState> states;
+    states.reserve(N);
     std::vector<ImuPreintegratorV2> preints;
+    preints.reserve(N);
     std::vector<IntraScanImuTrajectory> intra_trajs(N);
 
     // Build initial intra-scan trajectories (bg=0, ba=0)
@@ -505,12 +517,12 @@ EvalMetrics runModeOnClip(const ClipData &clip_in, const std::string &mode_name,
                              Vector3d::Zero(), Vector3d::Zero());
     }
 
-    // Scan 0 establishes world = I_0(t_end) (or I_0(t_beg) at identity)
+    // Scan 0 establishes world = I_0(t_end); in Pass 0 Scan 0 is raw (inflated cov_p)
     PoseState s0;
     s0.time = clip.scans[0].t_end;
     s0.R_I = Matrix3d::Identity();
     s0.p_I = Vector3d::Zero();
-    s0.cov_p = Matrix3d::Identity() * 1e-4;
+    s0.cov_p = Matrix3d::Identity() * 2.5e-3;
     states.push_back(s0);
 
     {
@@ -554,11 +566,11 @@ EvalMetrics runModeOnClip(const ClipData &clip_in, const std::string &mode_name,
         sk.time = clip.scans[k].t_end;
         sk.R_I = R_pred;
         sk.p_I = p_pred;
-        sk.cov_p = cov_pk;
+        sk.cov_p = cov_pk + Matrix3d::Identity() * 4e-4;  // Pass-0 deskewing uncertainty floor
         states.push_back(sk);
         vmap.addPoints(pts_w);
 
-        // Adaptive observability check (for v2_full)
+        // Adaptive observability check (for v2_full when --adaptive is enabled)
         if (cfg.use_adaptive_window && static_cast<int>(states.size()) >= cfg.min_window_frames) {
             std::vector<ImuPreintegratorV2> preints_tmp = preints;
             DynamicInitializerV2::solveGyroBias(states, preints_tmp, cfg.sigma_bg_prior);
@@ -588,9 +600,10 @@ EvalMetrics runModeOnClip(const ClipData &clip_in, const std::string &mode_name,
         m.g_err_p0_deg = std::acos(cos_p0) * 180.0 / M_PI;
     }
 
-    // Outer refinement Pass-1: rebuild map & re-register with ballistic IMU deskewing
-    // (Improvement 1 also self-undistorts Scan 0!)
-    if (init_res.success) {
+    // Outer refinement (Pass 1..P): rebuild map & re-register with ballistic IMU deskewing
+    // Applied equally to all modes; Improvement 1 also self-undistorts Scan 0!
+    std::vector<PoseState> states_curr = states;
+    for (int pass = 0; pass < num_passes && init_res.success; ++pass) {
         Vector3d ba_est = init_res.ba;
         Vector3d bg_est = init_res.bg;
         Vector3d g_est = init_res.g_world;
@@ -605,19 +618,17 @@ EvalMetrics runModeOnClip(const ClipData &clip_in, const std::string &mode_name,
         std::vector<Vector3d> pts0_w;
         pts0_w.reserve(scans_ds[0].size());
         if (cfg.use_imu_analytical_undistort) {
-            // Self-undistort Scan 0 to its end frame (= states[0]) using backward/forward velocity:
-            // v_0 at t_beg ~ v_0(t_end) - (g_est + R_0 * mean_sf) * scan_dt
             double dt0 = intra_trajs[0].scan_dt;
-            Matrix3d R_0_beg = states[0].R_I * intra_trajs[0].endDeltaR().transpose();
+            Matrix3d R_0_beg = states_curr[0].R_I * intra_trajs[0].endDeltaR().transpose();
             Vector3d v_0_beg = init_res.velocities_world[0] -
                                g_est * dt0 - R_0_beg * intra_trajs[0].endDeltaVsf();
-            Vector3d p_0_beg = states[0].p_I - v_0_beg * dt0 - 0.5 * g_est * dt0 * dt0 -
+            Vector3d p_0_beg = states_curr[0].p_I - v_0_beg * dt0 - 0.5 * g_est * dt0 * dt0 -
                                R_0_beg * intra_trajs[0].endDeltaPsf();
             for (const auto &p : scans_ds[0]) {
                 Vector3d pr(p.x, p.y, p.z);
                 Vector3d p_L_end = intra_trajs[0].deskewWithDynamicsToEnd(
                     p.tau, pr, R_0_beg, p_0_beg, v_0_beg, g_est, clip.R_IL, clip.t_IL);
-                pts0_w.push_back(states[0].R_I * (clip.R_IL * p_L_end + clip.t_IL) + states[0].p_I);
+                pts0_w.push_back(states_curr[0].R_I * (clip.R_IL * p_L_end + clip.t_IL) + states_curr[0].p_I);
             }
         } else {
             for (const auto &p : scans_ds[0]) {
@@ -628,7 +639,11 @@ EvalMetrics runModeOnClip(const ClipData &clip_in, const std::string &mode_name,
         vmap.addPoints(pts0_w);
 
         std::vector<PoseState> states_ref;
-        states_ref.push_back(states[0]);
+        PoseState s0_ref = states_curr[0];
+        s0_ref.cov_p = cfg.use_imu_analytical_undistort
+                           ? (Matrix3d::Identity() * 1e-4)
+                           : (Matrix3d::Identity() * 2.5e-3);
+        states_ref.push_back(s0_ref);
 
         for (int k = 1; k < used_N; ++k) {
             double dt_ik = clip.scans[k].t_end - clip.scans[k - 1].t_end;
@@ -669,8 +684,16 @@ EvalMetrics runModeOnClip(const ClipData &clip_in, const std::string &mode_name,
         InitResultV2 res_ref = cfg.use_qcqp_map_ba
                                    ? DynamicInitializerV2::solveQCQPAndMAP(states_ref, preints, cfg)
                                    : DynamicInitializerV2::solveBaselineV1(states_ref, preints, cfg);
-        if (res_ref.success) {
-            init_res = res_ref;
+        if (!res_ref.success) break;
+
+        double cos_diff = std::min(1.0, std::max(-1.0,
+            res_ref.g_world.normalized().dot(init_res.g_world.normalized())));
+        double dg_deg = std::acos(cos_diff) * 180.0 / M_PI;
+        double dv = (res_ref.v0_world - init_res.v0_world).norm();
+        init_res = res_ref;
+        states_curr = std::move(states_ref);
+        if (dg_deg < 0.05 && dv < 0.01) {
+            break;
         }
     }
 
@@ -684,7 +707,11 @@ EvalMetrics runModeOnClip(const ClipData &clip_in, const std::string &mode_name,
             init_res.g_world.normalized().dot(clip.gt_g_in_I0.normalized())));
         m.g_err_deg = std::acos(cos_g) * 180.0 / M_PI;
         m.ba_err = (init_res.ba - ba_inject).norm();
-        m.speed_err = std::abs(init_res.v0_world.norm() - clip.gt_speed_0);
+        if (clip.has_gt_speed) {
+            m.speed_err = std::abs(init_res.v0_world.norm() - clip.gt_speed_0);
+        } else {
+            m.speed_err = -1.0;
+        }
         if (clip.has_gt_v0) {
             m.v0_err = (init_res.v0_world - clip.gt_v0_in_I0).norm();
         } else {
@@ -692,6 +719,7 @@ EvalMetrics runModeOnClip(const ClipData &clip_in, const std::string &mode_name,
         }
         m.bg_err = init_res.bg.norm();
         m.sig_g = init_res.sigma_grav_deg;
+        m.sig_gc = init_res.sigma_grav_cond_deg;
         m.sig_v = init_res.sigma_v0;
     }
     return m;
@@ -701,16 +729,25 @@ EvalMetrics runModeOnClip(const ClipData &clip_in, const std::string &mode_name,
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        std::cerr << "Usage: eval_dynamic_init <clip_dir> [--max_frames N] [--ba bx,by,bz]\n";
+        std::cerr << "Usage: eval_dynamic_init <clip_dir> [--max_frames N] [--ba bx,by,bz] [--adaptive] [--with_unreg] [--passes P]\n";
         return 1;
     }
     std::string clip_dir = argv[1];
     int max_frames = 20;
+    int num_passes = 1;
+    bool adaptive = false;
+    bool with_unreg = false;
     Vector3d ba_inject = Vector3d::Zero();
     for (int i = 2; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--max_frames" && i + 1 < argc) {
             max_frames = std::stoi(argv[++i]);
+        } else if (arg == "--passes" && i + 1 < argc) {
+            num_passes = std::max(0, std::stoi(argv[++i]));
+        } else if (arg == "--adaptive") {
+            adaptive = true;
+        } else if (arg == "--with_unreg") {
+            with_unreg = true;
         } else if (arg == "--ba" && i + 1 < argc) {
             std::string s = argv[++i];
             std::replace(s.begin(), s.end(), ',', ' ');
@@ -725,10 +762,17 @@ int main(int argc, char **argv) {
         return 2;
     }
 
-    std::vector<std::string> modes = {"v1_baseline", "v2_imp1", "v2_imp12", "v2_full"};
+    std::vector<std::string> modes;
+    if (adaptive) {
+        modes = {"v2_full"};
+    } else {
+        modes = {"v1_baseline", "v2_imp1", "v2_imp12", "v2_full"};
+        if (with_unreg) modes.push_back("v2_unreg_ba");
+    }
+
     std::cout << std::fixed << std::setprecision(4);
     for (const auto &mode : modes) {
-        EvalMetrics m = runModeOnClip(clip, mode, max_frames, ba_inject);
+        EvalMetrics m = runModeOnClip(clip, mode, max_frames, ba_inject, adaptive, num_passes);
         std::cout << clip.name
                   << " | mode=" << std::setw(11) << std::left << m.mode << std::right
                   << " | ok=" << (m.success ? 1 : 0)
@@ -739,6 +783,7 @@ int main(int argc, char **argv) {
                   << " | spd_err=" << std::setw(7) << m.speed_err << " m/s"
                   << " | ba_err=" << std::setw(7) << m.ba_err << " m/s2"
                   << " | sig_g=" << std::setw(6) << m.sig_g
+                  << " | sig_gc=" << std::setw(6) << m.sig_gc
                   << " | sig_v=" << std::setw(6) << m.sig_v
                   << " | time=" << std::setw(7) << m.elapsed_ms << " ms\n";
     }

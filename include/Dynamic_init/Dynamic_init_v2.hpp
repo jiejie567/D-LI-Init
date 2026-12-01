@@ -545,16 +545,19 @@ struct InitConfigV2 {
     bool use_qcqp_map_ba = true;
     bool use_anisotropic_cov_irls = true;
     bool use_adaptive_window = true;
+    bool use_mad_adaptive_cauchy = true;  // Scale-normalized Cauchy IRLS via chi2_6 median
+    bool enable_ba_prior = true;          // Disable to test unregularized-ba degeneracy
 
-    double sigma_ba_prior = 0.25;  // m/s^2 Gaussian MAP prior on accelerometer bias
+    double sigma_ba_prior = 0.20;  // m/s^2 Gaussian MAP prior on accelerometer bias
     double sigma_bg_prior = 0.20;  // rad/s weak MAP prior on gyro bias
     double cauchy_c2 = 12.59;      // ~chi2_{6, 0.95} for 6-DoF pre-integration residual
     int irls_iters = 3;
 
     int min_window_frames = 8;
     int max_window_frames = 25;
-    double target_grav_sigma_deg = 0.8;
-    double target_vel_sigma = 0.12;
+    double target_grav_sigma_deg = 1.85;
+    double target_grav_cond_deg = 1.35;
+    double target_vel_sigma = 0.28;
 };
 
 struct InitResultV2 {
@@ -567,7 +570,8 @@ struct InitResultV2 {
     std::vector<Eigen::Vector3d> velocities_world;
 
     // Uncertainty diagnostics
-    double sigma_grav_deg = 180.0;
+    double sigma_grav_deg = 180.0;       // Marginal gravity uncertainty (jointly with ba)
+    double sigma_grav_cond_deg = 180.0;  // Conditional gravity uncertainty (fixing ba)
     double sigma_v0 = 100.0;
     double min_grav_info_eig = 0.0;
     double objective_cost = 0.0;
@@ -767,6 +771,7 @@ public:
         Eigen::VectorXd u_star = Eigen::VectorXd::Zero(dim_u);
         Eigen::MatrixXd H_uu_last;
         Eigen::MatrixXd H_ug_last;
+        Eigen::Matrix3d H_gg_last = Eigen::Matrix3d::Zero();
         Eigen::Matrix3d M_last = Eigen::Matrix3d::Zero();
 
         for (int irls = 0; irls < max_irls; ++irls) {
@@ -777,7 +782,9 @@ public:
             Eigen::Vector3d b_g = Eigen::Vector3d::Zero();
 
             // Gaussian MAP prior on b_a: ||b_a||^2 / sigma_ba_prior^2
-            if (cfg.sigma_ba_prior > 0.0) {
+            if (!cfg.enable_ba_prior) {
+                H_uu.block<3, 3>(idx_ba, idx_ba) += 1e-4 * Eigen::Matrix3d::Identity();
+            } else if (cfg.sigma_ba_prior > 0.0) {
                 double w_ba = 1.0 / (cfg.sigma_ba_prior * cfg.sigma_ba_prior);
                 H_uu.block<3, 3>(idx_ba, idx_ba) += w_ba * Eigen::Matrix3d::Identity();
             } else {
@@ -850,10 +857,12 @@ public:
             u_star = H_uu_inv_b_u - H_uu_inv_H_ug * g_star;
             H_uu_last = H_uu;
             H_ug_last = H_ug;
+            H_gg_last = H_gg;
             M_last = M;
 
             // Update Cauchy IRLS weights for next round
             if (cfg.use_anisotropic_cov_irls && irls + 1 < max_irls) {
+                std::vector<double> d2_vec(n_edges, 0.0);
                 for (int k = 0; k < n_edges; ++k) {
                     const auto &fi = states[k];
                     const auto &fj = states[k + 1];
@@ -875,8 +884,21 @@ public:
                         -R_iT * v_i + R_iT * v_j - dt * R_iT * g_star - J_v_ba * b_a -
                         (pi.delta_v - J_v_ba * pi.linearized_ba);
 
-                    double d2 = std::max(0.0, (r_k.transpose() * base_W[k] * r_k)(0, 0));
-                    irls_weights[k] = 1.0 / (1.0 + d2 / cfg.cauchy_c2);
+                    d2_vec[k] = std::max(0.0, (r_k.transpose() * base_W[k] * r_k)(0, 0));
+                }
+
+                double robust_scale = 1.0;
+                if (cfg.use_mad_adaptive_cauchy && n_edges >= 3) {
+                    std::vector<double> d2_sorted = d2_vec;
+                    size_t mid = d2_sorted.size() / 2;
+                    std::nth_element(d2_sorted.begin(), d2_sorted.begin() + mid, d2_sorted.end());
+                    double med_d2 = d2_sorted[mid];
+                    robust_scale = std::max(1.0, med_d2 / 5.3481);  // median of chi2_6 is 5.3481
+                }
+                double weight_scale = std::min(robust_scale, 25.0);
+                double c2_scaled = cfg.cauchy_c2 * robust_scale;
+                for (int k = 0; k < n_edges; ++k) {
+                    irls_weights[k] = (1.0 / weight_scale) / (1.0 + d2_vec[k] / c2_scaled);
                 }
             }
         }
@@ -893,14 +915,30 @@ public:
             res.velocities_world[i] = u_star.segment<3>(i * 3);
         }
 
-        // Compute marginal tangent-plane gravity uncertainty & v0 uncertainty
-        // Restrict information matrix (including M + tangent-space curvature) to tangent basis B_g
+        // Compute marginal tangent-plane gravity uncertainty (jointly with ba)
         Eigen::Matrix<double, 3, 2> Bg = tangentBasis(g_star);
         Eigen::Matrix2d H_theta = (cfg.gravity_norm * cfg.gravity_norm) * (Bg.transpose() * M_last * Bg);
         Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> eig_th(0.5 * (H_theta + H_theta.transpose()));
         double min_eig_th = std::max(1e-9, eig_th.eigenvalues()(0));
         res.min_grav_info_eig = min_eig_th;
         res.sigma_grav_deg = std::sqrt(1.0 / min_eig_th) * 180.0 / M_PI;
+
+        // Conditional gravity uncertainty (fixing ba) via H_vv Schur complement
+        int dim_v = n_poses * 3;
+        Eigen::MatrixXd H_vv = H_uu_last.topLeftCorner(dim_v, dim_v);
+        Eigen::MatrixXd H_vg = H_ug_last.topRows(dim_v);
+        Eigen::LDLT<Eigen::MatrixXd> ldlt_vv(H_vv);
+        if (ldlt_vv.info() == Eigen::Success) {
+            Eigen::Matrix3d M_cond = H_gg_last - H_vg.transpose() * ldlt_vv.solve(H_vg);
+            Eigen::Matrix2d H_theta_cond =
+                (cfg.gravity_norm * cfg.gravity_norm) * (Bg.transpose() * M_cond * Bg);
+            Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> eig_cond(
+                0.5 * (H_theta_cond + H_theta_cond.transpose()));
+            double min_eig_cond = std::max(1e-9, eig_cond.eigenvalues()(0));
+            res.sigma_grav_cond_deg = std::sqrt(1.0 / min_eig_cond) * 180.0 / M_PI;
+        } else {
+            res.sigma_grav_cond_deg = res.sigma_grav_deg;
+        }
 
         // Exact marginal covariance of v0 coupling unconstrained u with 2-DoF tangent gravity theta_g
         Eigen::MatrixXd H_uu_inv = H_uu_last.ldlt().solve(Eigen::MatrixXd::Identity(dim_u, dim_u));
@@ -920,6 +958,7 @@ public:
         if (res.frames_used < cfg.min_window_frames) return false;
         if (res.frames_used >= cfg.max_window_frames) return true;
         return (res.sigma_grav_deg <= cfg.target_grav_sigma_deg) &&
+               (res.sigma_grav_cond_deg <= cfg.target_grav_cond_deg) &&
                (res.sigma_v0 <= cfg.target_vel_sigma);
     }
 };
