@@ -80,6 +80,7 @@ void Dynamic_init::Dynamic_Initialization(int &orig_odom_freq, int &cut_frame_nu
 }
 
 void Dynamic_init::solve_Rot_bias_gyro() {
+    if (system_state.size() < 2) return;
     M3D A;
     V3D b;
     V3D delta_bg;
@@ -101,7 +102,9 @@ void Dynamic_init::solve_Rot_bias_gyro() {
     delta_bg = A.ldlt().solve(b);
     ROS_WARN_STREAM("gyroscope bias initial calibration " << delta_bg.transpose());
 
-    gyro_bias += delta_bg;
+    if (delta_bg.allFinite()) {
+        gyro_bias += delta_bg;
+    }
 
     for (auto frame_i = system_state.begin(); next(frame_i) != system_state.end( ); frame_i++)
     {
@@ -127,6 +130,7 @@ MatrixXd TangentBasis(Vector3d &g0)
 
 void Dynamic_init::RefineGravity(StatesGroup icp_state, Vector3d &g, VectorXd &x)
 {
+    if (system_state.size() < 2 || g.norm() < 1e-3) return;
     Vector3d g0 = g.normalized() * G.norm();
     Vector3d lx, ly;
     //VectorXd x;
@@ -195,6 +199,7 @@ void Dynamic_init::RefineGravity(StatesGroup icp_state, Vector3d &g, VectorXd &x
 }
 
 void Dynamic_init::LinearAlignment(StatesGroup icp_state, VectorXd &x){
+    if (system_state.size() < 2) return;
     int all_pose_count = system_state.size();
     int n_state = all_pose_count * 3 + 3 + 3;
 
@@ -270,6 +275,7 @@ void Dynamic_init::LinearAlignment(StatesGroup icp_state, VectorXd &x){
 
 void Dynamic_init::RefineGravity_withoutba(StatesGroup icp_state, Vector3d &g, VectorXd &x)
 {
+    if (system_state.size() < 2 || g.norm() < 1e-3) return;
     Vector3d g0 = g.normalized() * G.norm();
     Vector3d lx, ly;
     //VectorXd x;
@@ -336,6 +342,7 @@ void Dynamic_init::RefineGravity_withoutba(StatesGroup icp_state, Vector3d &g, V
 }
 
 void Dynamic_init::LinearAlignment_withoutba(StatesGroup icp_state, VectorXd &x){
+    if (system_state.size() < 2) return;
     int all_pose_count = system_state.size();
     int n_state = all_pose_count * 3 + 3;
 

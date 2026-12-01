@@ -105,6 +105,21 @@ rosbag play xxx.bag
 | `LO_MODE` | Run pure LiDAR odometry without IMU when `LGO_MODE` is enabled (`0` = disabled). |
 | `LIO_MODE` | Bypass dynamic initialization and run static-init LIO directly (`0` = disabled). |
 
+### Plotting Results & Standalone Math Tests
+
+Visualize logged velocity, gyroscope bias, and gravity convergence from `Log/Li_D_init_fastlio.txt`:
+```bash
+python3 python_code/result_plot.py --input Log/Li_D_init_fastlio.txt
+# Or save directly in headless environments:
+python3 python_code/result_plot.py --input Log/Li_D_init_fastlio.txt --save Log/state_convergence.png
+```
+
+Run the standalone C++14/Eigen mathematical unit tests (verifies `TangentBasis`, pre-integration Jacobian slices, IMU interpolation weights, and synthetic 20-frame dynamic alignment):
+```bash
+g++ -std=c++14 -O2 -I/usr/include/eigen3 tests/test_dynamic_init_math.cpp -o /tmp/test_dynamic_init_math
+/tmp/test_dynamic_init_math
+```
+
 ---
 
 ## 4. Changelog & Maintenance Fixes
@@ -114,14 +129,15 @@ Compared to the initial research prototype, this release includes:
   * Fixed `RefineGravity` / `RefineGravity_withoutba` normal-equation matrices (`A`, `b`) not being zeroed inside the tangent-space refinement loop.
   * Fixed frame-end IMU linear interpolation weights in `Forward_propagation_with_imu` and enabled full accumulated position propagation (`pos_imu`) with consistent Jacobian blocks.
   * Fixed the `dv_dbg` Jacobian block index in `IntegrationBase::evaluate` and made `TangentBasis` colinearity checks numerically robust.
+  * Strengthened outer refinement convergence checks across gravity norm, gravity vector, and initial velocity `V_0`, and added defensive finite/frame-count guards in `Dynamic_init`.
 * **Memory & Stability Fixes**:
   * Replaced raw `IntegrationBase*` pointers with `std::shared_ptr<IntegrationBase>` to eliminate per-frame leaks and undefined destructor behavior.
   * Replaced hardcoded author local paths with `ROOT_DIR`-relative `Log/` paths (`FILE_DIR` / `DEBUG_FILE_DIR`) and added `Log/.gitkeep`.
   * Fixed null-check ordering, `feats_undistort->clear()`, and `standard_pcl_cbk` buffer resets on timestamp loopback.
-* **Build & Configuration Cleanups**:
-  * Removed unused `Ceres`, `PythonLibs`, and `matplotlibcpp.h` dependencies from `CMakeLists.txt` and headers; enabled OpenMP on ARM/aarch64 platforms (`Jetson`, etc.) and defaulted build type to `Release`.
-  * Fixed `livox_mid360.launch`, `ouster.launch`, `robosense.launch`, and removed the case-colliding duplicate `rviz_cfg/D_LI_init.rviz`.
-  * Added `.gitignore`, `Dockerfile`, and updated `package.xml`.
+* **Build, Tools & Configuration Cleanups**:
+  * Removed unused `Ceres`, `PythonLibs`, and `matplotlibcpp.h` dependencies from `CMakeLists.txt` and headers; disabled unused Sophus internal test/example targets for faster builds; enabled OpenMP on ARM/aarch64 platforms and defaulted build type to `Release`.
+  * Fixed all `launch/*.launch` files (`D_Li_init.rviz` references, stray debug text, and `LIO_MODE=0` in `hesai_pandarXT.launch`) and removed the case-colliding duplicate `rviz_cfg/D_LI_init.rviz`.
+  * Updated `python_code/result_plot.py` and `matlab_code/result_plot.m` to plot `Log/Li_D_init_fastlio.txt`, added `tests/test_dynamic_init_math.cpp`, `.gitignore`, `Dockerfile` (verified end-to-end with `ros:noetic` + `catkin_make`), and updated `package.xml`.
 
 ---
 

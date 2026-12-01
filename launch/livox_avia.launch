@@ -16,6 +16,4 @@
 	<node launch-prefix="nice" pkg="rviz" type="rviz" name="rviz" args="-d $(find lidar_imu_init)/rviz_cfg/D_Li_init.rviz" />
 	</group>
 
-	launch-prefix="gdb -ex run --args"
-
 </launch>

@@ -1,4 +1,4 @@
-FROM ros:noetic-perception
+FROM ros:noetic
 
 ENV DEBIAN_FRONTEND=noninteractive
 SHELL ["/bin/bash", "-c"]

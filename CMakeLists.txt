@@ -34,6 +34,8 @@ else()
   add_definitions(-DMP_PROC_NUM=1)
 endif()
 
+set(BUILD_SOPHUS_TESTS OFF CACHE BOOL "" FORCE)
+set(BUILD_SOPHUS_EXAMPLES OFF CACHE BOOL "" FORCE)
 add_subdirectory(Thirdparty/Sophus)
 add_subdirectory(Thirdparty/tessil-src)
 
@@ -61,7 +63,6 @@ find_package(PCL 1.8 REQUIRED)
 message(Eigen: ${EIGEN3_INCLUDE_DIR})
 
 include_directories(
-     ../../devel/include
 	${catkin_INCLUDE_DIRS} 
   ${EIGEN3_INCLUDE_DIR}
   ${PCL_INCLUDE_DIRS}

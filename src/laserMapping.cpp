@@ -1352,6 +1352,8 @@ int main(int argc, char **argv)
     int iteration_num = 0;
     int measures_num = -1;
     bool data_alignment = 0;
+    V3D last_grav_vec(Zero3d);
+    V3D last_v0_vec(Zero3d);
     while (status)
     {
         if (flg_exit) break;
@@ -1405,15 +1407,6 @@ int main(int argc, char **argv)
             /// 未下采样的Point3D点
             feats_points_full = Measures.points;
 
-            // if(frame_id < dynamic_init->data_accum_length){
-            //     pcl::PointCloud<PointType>::Ptr cloudyuanshi(new pcl::PointCloud<PointType>());
-            //     *cloudyuanshi = *Measures.lidar;
-            //     cloudyuanshi->height = 1;
-            //     cloudyuanshi->width = Measures.lidar->size();
-            //     std::string filenameyuanshi = "/home/myx/fighting/LGO_WS/src/LiDAR_DYNAMIC_INIT/pcb/yuanshi/yuanshi"+ std::to_string(frame_id)+ ".pcd";
-            //     pcl::io::savePCDFile(filenameyuanshi, *(cloudyuanshi));
-            // }
-
             p_imu->Process(Measures, state, feats_undistort, dynamic_init->get_acc_bias(), dynamic_init->get_gyro_bias());
 
             if (feats_undistort == nullptr || feats_undistort->empty())
@@ -1423,14 +1416,6 @@ int main(int argc, char **argv)
                 ROS_WARN("First frame, no points stored.");
                 continue;
             }
-            // if(frame_id < dynamic_init->data_accum_length){
-            //     pcl::PointCloud<PointType>::Ptr cloudshowqujibian(new pcl::PointCloud<PointType>());
-            //     *cloudshowqujibian = (*feats_undistort);
-            //     cloudshowqujibian->height = 1;
-            //     cloudshowqujibian->width = feats_undistort->size();
-            //     std::string filenamequjibian = "/home/myx/fighting/LGO_WS/src/LiDAR_DYNAMIC_INIT/pcb/qujibian/qujibian"+ std::to_string(frame_id)+ ".pcd";
-            //     pcl::io::savePCDFile(filenamequjibian, *(cloudshowqujibian));
-            // }
 
             feats_points = PCLtoPoint3D(feats_undistort, RAW);
             current_dt = p_imu->frame_dt;
@@ -1769,46 +1754,6 @@ int main(int argc, char **argv)
             if(!imu_en){
                 *feats_down_body = point3DtoPCL(feats_points, UNDISTORT);
                 last_state = state;
-                // if(frame_id < dynamic_init->data_accum_length){
-                //     pcl::PointCloud<PointType>::Ptr cloudshow(new pcl::PointCloud<PointType>());
-                //     *cloudshow = *feats_down_body;
-                //     cloudshow->height = 1;
-                //     cloudshow->width = feats_down_body->size();
-                //     std::string filenamequjibian_fin = "/home/myx/fighting/LGO_WS/src/LiDAR_DYNAMIC_INIT/pcb/qujibianfin/qujibianfin"+ std::to_string(frame_id)+ ".pcd";
-                //     pcl::io::savePCDFile(filenamequjibian_fin, *(cloudshow));
-                //     if (1) {
-                //         int size = feats_down_body->points.size();
-                //         PointCloudXYZI::Ptr laserCloudWorld(new PointCloudXYZI(size, 1));
-                //         for (int i = 0; i < size; i++) {
-                //         pointBodyToWorld(&feats_down_body->points[i], &laserCloudWorld->points[i]);
-                //         }
-                //         *qujibian_map_save += *laserCloudWorld;
-                //     }
-                //     if (1) {
-                //         int size = feats_undistort->points.size();
-                //         PointCloudXYZI::Ptr laserCloudWorld(new PointCloudXYZI(size, 1));
-                //         for (int i = 0; i < size; i++) {
-                //         pointBodyToWorld(&feats_undistort->points[i], &laserCloudWorld->points[i]);
-                //         }
-                //         *xuanzhaun_map_save += *laserCloudWorld;
-                //     }
-                //     if (1) {
-                //         int size = Measures.lidar->points.size();
-                //         PointCloudXYZI::Ptr laserCloudWorld(new PointCloudXYZI(size, 1));
-                //         for (int i = 0; i < size; i++) {
-                //         pointBodyToWorld(&Measures.lidar->points[i], &laserCloudWorld->points[i]);
-                //         }
-                //         *yuanshi_map_save += *laserCloudWorld;
-                //     }
-                //     if(frame_id == dynamic_init->data_accum_length - 1){
-                //         std::string filenamequjibian_map = "/home/myx/fighting/LGO_WS/src/LiDAR_DYNAMIC_INIT/pcb/qujibianfin/map"+ std::to_string(0000000)+ ".pcd";
-                //         std::string filenameyuanshi_map = "/home/myx/fighting/LGO_WS/src/LiDAR_DYNAMIC_INIT/pcb/yuanshi/yuanshi_map"+ std::to_string(0000000)+ ".pcd";
-                //         std::string filenamequxuanzhuan_map = "/home/myx/fighting/LGO_WS/src/LiDAR_DYNAMIC_INIT/pcb/qujibian/xuanzhuan_map"+ std::to_string(0000000)+ ".pcd";
-                //         pcl::io::savePCDFile(filenamequjibian_map, *(qujibian_map_save));
-                //         pcl::io::savePCDFile(filenamequxuanzhuan_map, *(xuanzhaun_map_save));
-                //         pcl::io::savePCDFile(filenameyuanshi_map, *(yuanshi_map_save));
-                //     }
-                // }
             }
             /******* Publish odometry *******/
             publish_odometry(pubOdomAftMapped);
@@ -1834,18 +1779,6 @@ int main(int argc, char **argv)
             publish_effect_world(pubLaserCloudEffect);
             if (path_en) publish_path(pubPath, measures_num);
             std::chrono::steady_clock::time_point frame_end = std::chrono::steady_clock::now();
-            // if(frame_num < 100 && imu_en){
-            //     downSizeMap_fir.setInputCloud(feats_map);
-            //     downSizeMap_fir.filter(*feats_map_down_fir);
-            //     std::string filenamequjibian = "/home/myx/fighting/LGO_WS/src/LiDAR_DYNAMIC_INIT/pcb/map/map_fir"+ std::to_string(frame_num)+ ".pcd";
-            //     pcl::io::savePCDFile(filenamequjibian, *(feats_map_down_fir));
-            // }
-            // if(frame_id > 400){
-            //     downSizeMap.setInputCloud(feats_map);
-            //     downSizeMap.filter(*feats_map_down);
-            //     std::string filenamequjibian = "/home/myx/fighting/LGO_WS/src/LiDAR_DYNAMIC_INIT/pcb/map/map"+ std::to_string(0)+ ".pcd";
-            //     pcl::io::savePCDFile(filenamequjibian, *(feats_map_down));
-            // }
 
             if (dynamic_init->dynamic_init_fished == false)
             {
@@ -1892,8 +1825,10 @@ int main(int argc, char **argv)
                     current_g = dynamic_init->get_g();
                     if(!Iteration_begin){
                         Iteration_begin = true;
-                        cout<<"kaishidiedai!!!"<<endl;
+                        ROS_INFO("[D-LI-Init] Starting iterative dynamic initialization refinement...");
                         Last_g = dynamic_init->get_g();
+                        last_grav_vec = dynamic_init->get_Grav_L0();
+                        last_v0_vec = dynamic_init->get_V_0();
                         state.bias_a = Zero3d;
                         state.offset_R_L_I = Lidar_R_wrt_IMU;
                         state.offset_T_L_I = Lidar_T_wrt_IMU;
@@ -1928,12 +1863,19 @@ int main(int argc, char **argv)
                         continue;
                     }
                 }
-                if(abs(Last_g-current_g) < Iteration || iteration_num == Iteration_NUM)
+                const double vec_tol = std::max(Iteration * 5.0, 0.05);
+                const bool converged =
+                    (std::abs(Last_g - current_g) < Iteration) &&
+                    ((dynamic_init->get_Grav_L0() - last_grav_vec).norm() < vec_tol) &&
+                    ((dynamic_init->get_V_0() - last_v0_vec).norm() < vec_tol);
+                if(converged || iteration_num >= Iteration_NUM)
                 {
                     dynamic_init->dynamic_init_fished = true;
                 }else{
                     iteration_num ++;
                     Last_g = dynamic_init->get_g();
+                    last_grav_vec = dynamic_init->get_Grav_L0();
+                    last_v0_vec = dynamic_init->get_V_0();
                     state.bias_a = Zero3d;
                     state.offset_R_L_I = Lidar_R_wrt_IMU;
                     state.offset_T_L_I = Lidar_T_wrt_IMU;
